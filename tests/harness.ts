@@ -194,8 +194,14 @@ function createTestStorage() {
       void contentType;
       return Promise.resolve(`http://localhost:9000/test-bucket/${key}?presigned=put`);
     },
-    presignDownload: (key: string, _expiresIn: number) => {
-      return Promise.resolve(`http://localhost:9000/test-bucket/${key}?presigned=get`);
+    presignDownload: (key: string, _expiresIn: number, disposition?: "inline" | "attachment") => {
+      // Disposition rides in the fake URL so tests can assert what the
+      // browser would do with the presigned response.
+      return Promise.resolve(
+        `http://localhost:9000/test-bucket/${key}?presigned=get&disposition=${
+          disposition ?? "attachment"
+        }`,
+      );
     },
     putObject: (key: string, bytes: Uint8Array, contentType: string) => {
       objects.set(key, { bytes, contentType });

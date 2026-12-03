@@ -29,6 +29,7 @@
     "jsr:@std/path@^1.1.5": "1.1.6",
     "jsr:@std/semver@^1.0.6": "1.0.8",
     "jsr:@std/uuid@^1.0.9": "1.1.2",
+    "npm:@aws-sdk/client-s3@3": "3.1184.0",
     "npm:@aws-sdk/client-s3@^3.1184.0": "3.1184.0",
     "npm:@aws-sdk/s3-request-presigner@^3.1184.0": "3.1184.0",
     "npm:@opentelemetry/api@^1.9.0": "1.10.0",

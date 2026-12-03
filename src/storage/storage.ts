@@ -39,8 +39,14 @@ export interface Storage {
   ensureBucket(): Promise<void>;
   /** Short-lived presigned PUT the client uses to upload bytes directly. */
   presignUpload(objectKey: string, contentType: string, expiresIn: number): Promise<string>;
-  /** Short-lived presigned GET for an authorized download. */
-  presignDownload(objectKey: string, expiresIn: number): Promise<string>;
+  /** Short-lived presigned GET for an authorized download. `disposition`
+   * controls the browser behavior: "attachment" forces a file download,
+   * "inline" allows in-browser preview. */
+  presignDownload(
+    objectKey: string,
+    expiresIn: number,
+    disposition?: "inline" | "attachment",
+  ): Promise<string>;
   /** Server-side put — used by the HTML form path and tests. */
   putObject(objectKey: string, bytes: Uint8Array, contentType: string): Promise<void>;
   /** Head the object — proves the upload landed before metadata is recorded. */
@@ -59,6 +65,13 @@ export function createStorage(config: StorageConfig): Storage {
     },
     // R2/MinIO are path-style; the AWS SDK defaults to virtual-hosted style.
     forcePathStyle: true,
+    // SDK v3 speculatively computes a payload checksum and signs it into the
+    // presigned PUT. A browser fetch() of the file cannot reproduce that
+    // header, so strict S3 implementations (SeaweedFS, R2 production) reject
+    // the upload with a Content-Md5/Checksum mismatch. Compute checksums only
+    // when the API actually requires them.
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
   });
   const bucket = config.bucket;
 
@@ -71,8 +84,20 @@ export function createStorage(config: StorageConfig): Storage {
         new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: contentType }),
         { expiresIn },
       ),
-    presignDownload: (key, expiresIn) =>
-      getSignedUrl(client, new GetObjectCommand({ Bucket: bucket, Key: key }), { expiresIn }),
+    presignDownload: (key, expiresIn, disposition) => {
+      const command = new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        ...(disposition
+          ? {
+            ResponseContentDisposition: disposition === "inline"
+              ? "inline"
+              : `attachment; filename="${key.split("/").pop() ?? "document"}"`,
+          }
+          : {}),
+      });
+      return getSignedUrl(client, command, { expiresIn });
+    },
     putObject: (key, bytes, contentType) =>
       client.send(
         new PutObjectCommand({

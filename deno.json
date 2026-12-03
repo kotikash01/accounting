@@ -15,7 +15,7 @@
     "lint": "deno lint",
     "fmt": "deno fmt",
     "check": "deno check main.ts src/ tests/",
-    "test": "deno test -A --parallel"
+    "test": "deno test -A --parallel --env-file=tests/test.env"
   },
   "imports": {
     "@aws-sdk/client-s3": "npm:@aws-sdk/client-s3@^3.1184.0",

@@ -34,7 +34,12 @@ deno task dev          # DATABASE_URL should be the portal_app role URL
 ```
 
 Env vars: `DATABASE_URL` (app role), `MIGRATION_DATABASE_URL` (owner, optional), `APP_URL`,
-`AUTH_SECRET`, `PORT`.
+`AUTH_SECRET`, `PORT`. Rate-limit overrides `RATE_LIMIT_AUTH_PER_MINUTE`,
+`RATE_LIMIT_UPLOAD_PER_MINUTE`, `RATE_LIMIT_PAYMENT_PER_MINUTE` exist for tests only — leave them
+unset in production (defaults in `src/lib/ratelimit.ts`).
+
+Operations (deploying, health endpoints, log correlation, webhook triage): see
+[docs/RUNBOOK.md](docs/RUNBOOK.md).
 
 ## Tasks
 
@@ -47,7 +52,12 @@ deno task fmt     # deno fmt
 
 ## Milestones
 
-- **M1 (this PR)** — tenancy & auth: schema, firm signup, roles, invites with hashed single-use
-  tokens, post-login routing, RLS + invariant tests.
-- M2 documents (R2 presigned uploads, magic-byte validation) · M3 invoices & Stripe Connect direct
-  charges · M4 seat billing · M5 hardening.
+- **M1** — tenancy & auth: schema, firm signup, roles, invites with hashed single-use tokens,
+  post-login routing, RLS + invariant tests.
+- **M2** — documents (R2 presigned uploads, magic-byte validation).
+- **M3** — invoices & Stripe Connect direct charges.
+- **M4** — seat billing.
+- **M5 (this PR)** — hardening: audit-trail invariants (no state change without an event row),
+  per-firm rate limits on auth/upload/payment, liveness + DB-readiness endpoints, structured JSON
+  logging with request-id correlation, container + Fly.io deploy config, operations runbook, staff
+  preview/download under review, and the review-queue Actions layout fix.
