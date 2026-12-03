@@ -17,6 +17,8 @@ export interface Harness {
   auth: Auth;
   app: PortalApp;
   magicLinks: CapturedMagicLink[];
+  /** In-memory storage stand-in (same interface as production storage). */
+  storage: ReturnType<typeof createTestStorage>;
   /** Owner connection URL (migrations, role checks). Never used by app code. */
   adminUrl: string;
 }
@@ -68,8 +70,39 @@ async function initHarness(): Promise<Harness> {
       magicLinks.push({ email, url });
     },
   });
-  const app = createApp({ db, auth });
-  return { db, auth, app, magicLinks, adminUrl: fileAdminUrl };
+  const storage = createTestStorage();
+  const app = createApp({ db, auth, storage });
+  return { db, auth, app, magicLinks, storage, adminUrl: fileAdminUrl };
+}
+
+/**
+ * Test stand-in for the S3-compatible storage (MinIO in CI): an in-memory
+ * bucket with the same interface. Presigned URLs are synthetic — the tests
+ * assert they are minted after authorization, not that they are S3 signatures.
+ */
+function createTestStorage() {
+  const objects = new Map<string, { bytes: Uint8Array; contentType: string }>();
+  return {
+    bucket: "test-bucket",
+    ensureBucket: () => Promise.resolve(),
+    presignUpload: (key: string, contentType: string, _expiresIn: number) => {
+      void contentType;
+      return Promise.resolve(`http://localhost:9000/test-bucket/${key}?presigned=put`);
+    },
+    presignDownload: (key: string, _expiresIn: number) => {
+      return Promise.resolve(`http://localhost:9000/test-bucket/${key}?presigned=get`);
+    },
+    putObject: (key: string, bytes: Uint8Array, contentType: string) => {
+      objects.set(key, { bytes, contentType });
+      return Promise.resolve();
+    },
+    objectExists: (key: string) => Promise.resolve(objects.has(key)),
+    readHead: (key: string, length: number) => {
+      const obj = objects.get(key);
+      if (!obj) return Promise.reject(new Error("object not found"));
+      return Promise.resolve(obj.bytes.slice(0, length));
+    },
+  };
 }
 
 /* ------------------------------------------------------------------ helpers */

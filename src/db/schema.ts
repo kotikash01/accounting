@@ -1,4 +1,5 @@
 import {
+  bigint,
   boolean,
   integer,
   pgTable,
@@ -143,6 +144,66 @@ export const seatEvents = pgTable("seat_events", {
   fromCount: integer("from_count").notNull(),
   toCount: integer("to_count").notNull(),
   reason: text("reason").notNull(),
+  actorId: text("actor_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+// M2: documents ----------------------------------------------------------------
+
+export type DocumentRequestStatus = "open" | "received";
+
+export const documentRequests = pgTable("document_requests", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  clientId: uuid("client_id").notNull(),
+  title: text("title").notNull(),
+  description: text("description"),
+  status: text("status").$type<DocumentRequestStatus>().notNull().default("open"),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+export type DocumentStatus = "uploaded" | "pending_review" | "approved" | "rejected";
+
+export const documents = pgTable("documents", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  clientId: uuid("client_id").notNull(),
+  requestId: uuid("request_id"),
+  docType: text("doc_type").notNull(),
+  description: text("description"),
+  status: text("status").$type<DocumentStatus>().notNull().default("uploaded"),
+  currentVersion: integer("current_version").notNull().default(1),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+export const documentVersions = pgTable("document_versions", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  documentId: uuid("document_id").notNull(),
+  version: integer("version").notNull(),
+  objectKey: text("object_key").notNull(),
+  filename: text("filename").notNull(),
+  mimeType: text("mime_type").notNull(),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  uploadedBy: text("uploaded_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.firmId, t.id] }),
+  uniqueIndex("document_versions_unique_version").on(t.firmId, t.documentId, t.version),
+]);
+
+/** Append-only document audit. Never updated, never deleted. */
+export const documentStatusEvents = pgTable("document_status_events", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  documentId: uuid("document_id").notNull(),
+  fromStatus: text("from_status").$type<DocumentStatus | null>(),
+  toStatus: text("to_status").$type<DocumentStatus>().notNull(),
+  reason: text("reason"),
   actorId: text("actor_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);

@@ -1,8 +1,11 @@
 import { App } from "@fresh/core";
 import { and, sql } from "drizzle-orm";
 import { getSessionUser, listClientFirms, listStaffFirms } from "./auth/session.ts";
-import { clients, firmMemberships } from "./db/schema.ts";
+import { clients, documentRequests, documents, firmMemberships } from "./db/schema.ts";
 import { createClientWithAccess, createFirmWithOwner } from "./lib/firms.ts";
+import { createDocumentRequest } from "./lib/documents.ts";
+import { InvalidTransitionError, transitionDocument } from "./lib/documents.ts";
+import type { DocumentStatus } from "./db/schema.ts";
 import {
   createInvitation,
   InvalidInvitationError,
@@ -10,6 +13,7 @@ import {
   SeatLimitError,
 } from "./lib/invites.ts";
 import { resolveLanding } from "./lib/routing.ts";
+import { registerClientPortalRoutes } from "./routes/clientPortal.ts";
 import {
   type AppDeps,
   authMiddleware,
@@ -21,10 +25,12 @@ import { withFirmContext } from "./db/tenant.ts";
 
 export type PortalApp = App<PortalState>;
 
-const NAV = html`<nav><a href="/">Home</a><a href="/switch">Switch context</a></nav>`.valueOf();
+const NAV = html`<nav><a href="/">Home</a><a href="/switch">Switch context</a></nav>`;
 
 export function createApp(deps: AppDeps): PortalApp {
   const app = new App<PortalState>();
+
+  registerClientPortalRoutes(app, deps);
 
   app.all("/api/auth/*", (ctx) => deps.auth.handler(ctx.req));
 
@@ -212,6 +218,7 @@ export function createApp(deps: AppDeps): PortalApp {
                 <ul>
           <li><a href="/f/${firm.slug}/team">Team &amp; invitations</a></li>
           <li><a href="/f/${firm.slug}/clients">Clients</a></li>
+          <li><a href="/f/${firm.slug}/documents">Documents</a></li>
         </ul>
                 <p>${clientCount.n} client(s) on record.</p>
       `);
@@ -371,6 +378,155 @@ export function createApp(deps: AppDeps): PortalApp {
     }
   });
 
+  // ------------------------------------------------------- firm document desk
+  app.get("/f/:firmSlug/documents", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    return await withFirmContext(deps.db, firm.firmId, user.id, async (tx) => {
+      const rows = await tx.select({
+        id: documents.id,
+        clientName: sql<string>`c.name`,
+        docType: documents.docType,
+        description: documents.description,
+        status: documents.status,
+        version: documents.currentVersion,
+      })
+        .from(documents)
+        .innerJoin(
+          sql`clients as c`,
+          sql`c.firm_id = ${documents.firmId} and c.id = ${documents.clientId}`,
+        )
+        .orderBy(sql`documents.created_at desc`);
+      const requests = await tx.select({
+        id: documentRequests.id,
+        clientName: sql<string>`c.name`,
+        title: documentRequests.title,
+        status: documentRequests.status,
+      })
+        .from(documentRequests)
+        .innerJoin(
+          sql`clients as c`,
+          sql`c.firm_id = ${documentRequests.firmId} and c.id = ${documentRequests.clientId}`,
+        )
+        .orderBy(sql`document_requests.created_at desc`);
+      const clientRows = await tx.select({ id: clients.id, name: clients.name }).from(clients);
+      return page(html`
+        <h1>Documents — ${firm.name}</h1>${NAV}
+        <h2>Review queue</h2>
+        ${rows.length === 0
+          ? html`<p class="muted">No documents uploaded yet.</p>`
+          : html`<table><tr><th>Client</th><th>Type</th><th>Description</th><th>Version</th><th>Status</th><th>Actions</th></tr>
+            ${
+            rows.map((d) =>
+              html`
+                <tr>
+                  <td>${d.clientName}</td>
+                  <td>${d.docType}</td>
+                  <td>${d.description ?? ""}</td>
+                  <td>v${d.version}</td>
+                  <td>${d.status}</td>
+                  <td>
+                                  ${d.status === "uploaded"
+                                    ? html`
+                                      <form method="post" action="/f/${firm.slug}/documents/${d
+                                        .id}/review" style="display:inline">
+                                        <input type="hidden" name="action" value="pending_review">
+                                        <button type="submit">Review</button>
+                                      </form>
+                                    `
+                                    : ""}
+                                  ${d.status === "pending_review"
+                                    ? html`
+                                      <form method="post" action="/f/${firm.slug}/documents/${d
+                                        .id}/review" style="display:inline">
+                                        <input type="hidden" name="action" value="approved">
+                                        <button type="submit">Approve</button>
+                                      </form>
+                                      <form method="post" action="/f/${firm.slug}/documents/${d
+                                        .id}/review" style="display:inline">
+                                        <input type="hidden" name="action" value="rejected">
+                                        <label>Reason <input name="reason" required></label>
+                                        <button type="submit">Reject</button>
+                                      </form>
+                                    `
+                                    : ""}
+                                </td>
+                </tr>
+              `
+            )
+          }
+          </table>`}
+        <h2>Request a document from a client</h2>
+        ${clientRows.length === 0
+          ? html`<p class="muted">Add a client first — requests are addressed to a client.</p>`
+          : html`
+            <form method="post" action="/f/${firm.slug}/documents/requests">
+              <label>Client
+                            <select name="clientId">
+                              ${clientRows.map((c) =>
+                                html`<option value="${c.id}">${c.name}</option>`
+                              )}
+                            </select>
+                          </label>
+              <label>What do you need? <input name="title" required placeholder="2025 tax return"></label>
+              <label>Notes <input name="description"></label>
+              <button type="submit">Create request</button>
+            </form>
+          `}
+        <h2>Document requests</h2>
+        ${requests.length === 0
+          ? html`<p class="muted">No document requests yet.</p>`
+          : html`<table><tr><th>Client</th><th>Item</th><th>Status</th></tr>
+            ${
+            requests.map((r) =>
+              html`
+                <tr>
+                  <td>${r.clientName}</td>
+                  <td>${r.title}</td>
+                  <td>${r.status}</td>
+                </tr>
+              `
+            )
+          }
+          </table>`}
+      `);
+    });
+  });
+
+  app.post("/f/:firmSlug/documents/requests", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    const form = await ctx.req.formData();
+    const clientId = String(form.get("clientId") ?? "").trim();
+    const title = String(form.get("title") ?? "").trim();
+    const description = String(form.get("description") ?? "").trim() || null;
+    if (!clientId || !title) return badRequest("Client and a request title are required.");
+    await createDocumentRequest(deps.db, firm.firmId, user.id, { clientId, title, description });
+    return redirect(`/f/${firm.slug}/documents`);
+  });
+
+  app.post("/f/:firmSlug/documents/:documentId/review", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    const form = await ctx.req.formData();
+    const action = String(form.get("action") ?? "");
+    const reason = String(form.get("reason") ?? "").trim() || undefined;
+    try {
+      await transitionDocument(
+        deps.db,
+        firm.firmId,
+        user.id,
+        ctx.params.documentId,
+        action as DocumentStatus,
+        reason,
+      );
+    } catch (err) {
+      if (err instanceof InvalidTransitionError) return badRequest(err.message);
+      throw err;
+    }
+    return redirect(`/f/${firm.slug}/documents`);
+  });
+
   // ------------------------------------------------------------ client portal
   app.use("/portal", authMiddleware(deps));
   app.get("/portal", async (ctx) => {
@@ -383,9 +539,12 @@ export function createApp(deps: AppDeps): PortalApp {
           <p
             class="muted">You don't have access to any firm yet. Accept an invitation link to get started.</p>
         `
-        : html`<ul>${firms.map((f) => html`<li><strong>${f.name}</strong></li>`)}</ul>`
-    }
-      <p class="muted">Document uploads arrive in M2.</p>`);
+        : html`<ul>${
+          firms.map((f) =>
+            html`<li><a href="/c/${f.slug}"><strong>${f.name}</strong> — documents</a></li>`
+          )
+        }</ul>`
+    }`);
   });
 
   app.use("/switch", authMiddleware(deps));
