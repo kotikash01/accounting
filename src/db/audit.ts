@@ -18,6 +18,10 @@ export const TENANT_TABLES = [
   "documents",
   "document_versions",
   "document_status_events",
+  "invoices",
+  "invoice_line_items",
+  "invoice_status_events",
+  "payment_attempts",
 ] as const;
 
 export const NON_TENANT_TABLES = [
@@ -25,6 +29,7 @@ export const NON_TENANT_TABLES = [
   "session",
   "account",
   "verification",
+  "stripe_events",
   "schema_migrations",
 ] as const;
 

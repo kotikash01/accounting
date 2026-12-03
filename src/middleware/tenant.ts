@@ -8,6 +8,7 @@ import {
 import type { Auth } from "../auth/auth.ts";
 import type { Db } from "../db/client.ts";
 import type { ClientPortalScope } from "../routes/clientPortal.ts";
+import type { StripeClient } from "../lib/payments.ts";
 import type { Storage } from "../storage/storage.ts";
 import { notFound, redirect } from "../http/html.ts";
 
@@ -22,6 +23,12 @@ export interface AppDeps {
   db: Db;
   auth: Auth;
   storage: Storage;
+  /**
+   * Stripe (M3): the client for direct-charge checkout sessions plus the
+   * webhook signing secret. Null = payments disabled (UI says so; the
+   * webhook route answers 501).
+   */
+  stripe: { client: StripeClient; webhookSecret: string } | null;
 }
 
 /**

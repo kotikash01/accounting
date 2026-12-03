@@ -14,6 +14,9 @@ import {
 } from "./lib/invites.ts";
 import { resolveLanding } from "./lib/routing.ts";
 import { registerClientPortalRoutes } from "./routes/clientPortal.ts";
+import { registerInvoiceRoutes } from "./routes/invoices.ts";
+import { registerClientInvoiceRoutes } from "./routes/clientInvoices.ts";
+import { registerWebhookRoutes } from "./routes/webhooks.ts";
 import {
   type AppDeps,
   authMiddleware,
@@ -30,7 +33,14 @@ const NAV = html`<nav><a href="/">Home</a><a href="/switch">Switch context</a></
 export function createApp(deps: AppDeps): PortalApp {
   const app = new App<PortalState>();
 
+  // Tenant middleware MUST be registered before any /f/:firmSlug/* route
+  // (Fresh runs middleware in registration order).
+  app.use("/f/:firmSlug", tenantMiddleware(deps));
+
   registerClientPortalRoutes(app, deps);
+  registerInvoiceRoutes(app, deps);
+  registerClientInvoiceRoutes(app, deps);
+  registerWebhookRoutes(app, deps);
 
   app.all("/api/auth/*", (ctx) => deps.auth.handler(ctx.req));
 
@@ -203,7 +213,6 @@ export function createApp(deps: AppDeps): PortalApp {
   });
 
   // ------------------------------------------------------- firm workspace /f/*
-  app.use("/f/:firmSlug", tenantMiddleware(deps));
 
   app.get("/f/:firmSlug", async (ctx) => {
     const firm = ctx.state.firm!;
@@ -219,6 +228,7 @@ export function createApp(deps: AppDeps): PortalApp {
           <li><a href="/f/${firm.slug}/team">Team &amp; invitations</a></li>
           <li><a href="/f/${firm.slug}/clients">Clients</a></li>
           <li><a href="/f/${firm.slug}/documents">Documents</a></li>
+          <li><a href="/f/${firm.slug}/invoices">Invoices</a></li>
         </ul>
                 <p>${clientCount.n} client(s) on record.</p>
       `);
