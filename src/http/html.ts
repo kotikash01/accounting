@@ -67,6 +67,13 @@ export function notFound(): Response {
   return new Response("Not Found", { status: 404 });
 }
 
+export function json(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 export function badRequest(message: string): Response {
   return page(
     html`

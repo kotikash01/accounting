@@ -7,16 +7,21 @@ import {
 } from "../auth/session.ts";
 import type { Auth } from "../auth/auth.ts";
 import type { Db } from "../db/client.ts";
+import type { ClientPortalScope } from "../routes/clientPortal.ts";
+import type { Storage } from "../storage/storage.ts";
 import { notFound, redirect } from "../http/html.ts";
 
 export interface PortalState {
   user: SessionUser | null;
   firm: FirmScope | null;
+  /** Set by the client-portal middleware on /c/* routes. */
+  clientScope: ClientPortalScope | null;
 }
 
 export interface AppDeps {
   db: Db;
   auth: Auth;
+  storage: Storage;
 }
 
 /**

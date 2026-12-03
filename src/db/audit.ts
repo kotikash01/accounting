@@ -14,6 +14,10 @@ export const TENANT_TABLES = [
   "client_access",
   "invitations",
   "seat_events",
+  "document_requests",
+  "documents",
+  "document_versions",
+  "document_status_events",
 ] as const;
 
 export const NON_TENANT_TABLES = [
