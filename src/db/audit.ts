@@ -31,6 +31,7 @@ export const NON_TENANT_TABLES = [
   "verification",
   "stripe_events",
   "schema_migrations",
+  "plan_prices",
 ] as const;
 
 export interface TenantSchemaViolation {

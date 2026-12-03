@@ -24,11 +24,23 @@ import {
   SignatureVerificationError,
   verifyStripeSignature,
 } from "../lib/payments.ts";
+import { processInvoicePaymentFailedEvent, processSubscriptionEvent } from "../lib/billing.ts";
 
 interface CheckoutSessionShape {
   id: string;
   client_reference_id?: string | null;
   metadata?: Record<string, string> | null;
+  status?: unknown;
+  subscription?: unknown;
+  items?: unknown;
+}
+
+interface SubscriptionItemsShape {
+  data?: {
+    id?: string;
+    quantity?: number;
+    price?: { id?: string } | null;
+  }[];
 }
 
 interface PaymentIntentShape {
@@ -133,8 +145,37 @@ export function registerWebhookRoutes(app: PortalApp, deps: AppDeps): void {
         });
         return json({ received: true, ...result });
       }
+
+      /* ------------------------------------------------ M4: seat billing */
+
+      case "customer.subscription.created":
+      case "customer.subscription.updated":
+      case "customer.subscription.deleted": {
+        // The firm comes from the subscription's metadata[firm_id] WE set at
+        // checkout — events without it are acknowledged, not guessed.
+        const result = await processSubscriptionEvent(deps.db, event.id, event.type, {
+          id: object.id,
+          status: typeof object.status === "string" ? object.status : "",
+          metadata: object.metadata ?? null,
+          items: object.items as SubscriptionItemsShape | undefined,
+        });
+        return json({ received: true, ...result });
+      }
+      case "invoice.payment_failed": {
+        // Platform subscription payment failure: resolve the firm through
+        // Stripe's source of truth (the subscription's metadata), never the
+        // payload's bare fields.
+        const subscriptionId = typeof object.subscription === "string" ? object.subscription : null;
+        const result = await processInvoicePaymentFailedEvent(
+          deps.db,
+          deps.stripe.client,
+          event.id,
+          event.type,
+          subscriptionId,
+        );
+        return json({ received: true, ...result });
+      }
       default:
-        // Subscription lifecycle etc. is M4 work; acknowledge without state.
         return json({ received: true, ignored: event.type });
     }
   });

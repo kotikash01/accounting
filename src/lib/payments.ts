@@ -36,6 +36,66 @@ export interface StripeClient {
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ sessionId: string; url: string }>;
+
+  /* ------------------------------------------------------ M4: seat billing */
+
+  /** Create (or reuse) the platform customer for a firm's subscription. */
+  createCustomer(input: {
+    firmId: string;
+    email: string;
+    name: string;
+  }): Promise<{ customerId: string }>;
+
+  /**
+   * Subscription-mode Checkout for the firm's per-seat Price. The session's
+   * subscription carries OUR metadata[firm_id] — that is how later webhook
+   * events (which have no request fields to trust) resolve the firm.
+   */
+  createSubscriptionCheckoutSession(input: {
+    firmId: string;
+    customerId: string;
+    priceId: string;
+    successUrl: string;
+    cancelUrl: string;
+  }): Promise<{ sessionId: string; url: string }>;
+
+  /**
+   * The billing PROJECTION update (spec: Seat billing): push the internal
+   * seat count to the subscription item after the local transaction commits.
+   * `priceId` is set when the firm changes plan (prorations enabled).
+   */
+  updateSubscriptionItemQuantity(input: {
+    subscriptionItemId: string;
+    quantity: number;
+    priceId?: string;
+  }): Promise<{ quantity: number | null }>;
+
+  /** Read the projected quantity/price back (reconciliation + webhook resolution). */
+  retrieveSubscriptionItem(
+    subscriptionItemId: string,
+  ): Promise<{ quantity: number | null; priceId: string | null }>;
+
+  /**
+   * Retrieve a subscription by id — used by invoice.payment_failed handling
+   * to recover OUR metadata[firm_id] from the subscription's source of truth
+   * (Stripe), never from unsigned webhook payload fields.
+   */
+  retrieveSubscription(
+    subscriptionId: string,
+  ): Promise<{ status: string; metadata: Record<string, string> } | null>;
+
+  /**
+   * Seed one licensed per-seat Price for a plan (spec: plans are config;
+   * exact amounts come from plans.ts placeholder config). Idempotency lives
+   * in the caller (plan_prices row); this always creates a fresh product+price.
+   */
+  createPerSeatPrice(input: {
+    plan: string;
+    lookupKey: string;
+    unitAmountCents: number;
+    currency: string;
+    interval: "month";
+  }): Promise<{ productId: string; priceId: string }>;
 }
 
 export interface StripeConfig {
@@ -94,6 +154,148 @@ export function createStripeClient(config: StripeConfig): StripeClient {
       const session = await res.json();
       return { sessionId: session.id, url: session.url };
     },
+
+    /* ---------------------------------------------------- M4: seat billing */
+
+    async createCustomer(input) {
+      const form = new URLSearchParams({
+        email: input.email,
+        name: input.name,
+        "metadata[firm_id]": input.firmId,
+      });
+      const res = await fetch(`${apiBase}/v1/customers`, {
+        method: "POST",
+        headers: stripeHeaders(config),
+        body: form.toString(),
+      });
+      if (!res.ok) {
+        throw new Error(`stripe create customer failed: ${res.status} ${await res.text()}`);
+      }
+      const customer = await res.json();
+      return { customerId: customer.id };
+    },
+
+    async createSubscriptionCheckoutSession(input) {
+      const form = new URLSearchParams({
+        mode: "subscription",
+        customer: input.customerId,
+        "line_items[0][price]": input.priceId,
+        // Quantity starts at the current internal seat count; the webhook
+        // subscription events carry this metadata back to us — the only
+        // firm resolution a subscription event ever gets.
+        "line_items[0][quantity]": "1",
+        "subscription_data[metadata][firm_id]": input.firmId,
+        success_url: input.successUrl,
+        cancel_url: input.cancelUrl,
+      });
+      const res = await fetch(`${apiBase}/v1/checkout/sessions`, {
+        method: "POST",
+        headers: stripeHeaders(config),
+        body: form.toString(),
+      });
+      if (!res.ok) {
+        throw new Error(`stripe subscription checkout failed: ${res.status} ${await res.text()}`);
+      }
+      const session = await res.json();
+      return { sessionId: session.id, url: session.url };
+    },
+
+    async updateSubscriptionItemQuantity(input) {
+      const form = new URLSearchParams({
+        quantity: String(input.quantity),
+        // Spec: prorations for mid-cycle seat changes.
+        proration_behavior: "create_prorations",
+      });
+      if (input.priceId) form.set("price", input.priceId);
+      const res = await fetch(`${apiBase}/v1/subscription_items/${input.subscriptionItemId}`, {
+        method: "POST",
+        headers: stripeHeaders(config),
+        body: form.toString(),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `stripe subscription item update failed: ${res.status} ${await res.text()}`,
+        );
+      }
+      const item = await res.json();
+      return { quantity: typeof item.quantity === "number" ? item.quantity : null };
+    },
+
+    async retrieveSubscriptionItem(subscriptionItemId) {
+      const res = await fetch(`${apiBase}/v1/subscription_items/${subscriptionItemId}`, {
+        headers: stripeHeaders(config),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `stripe subscription item retrieve failed: ${res.status} ${await res.text()}`,
+        );
+      }
+      const item = await res.json();
+      return {
+        quantity: typeof item.quantity === "number" ? item.quantity : null,
+        priceId: typeof item.price?.id === "string" ? item.price.id : null,
+      };
+    },
+
+    async retrieveSubscription(subscriptionId) {
+      const res = await fetch(`${apiBase}/v1/subscriptions/${subscriptionId}`, {
+        headers: stripeHeaders(config),
+      });
+      if (res.status === 404) return null;
+      if (!res.ok) {
+        throw new Error(`stripe subscription retrieve failed: ${res.status} ${await res.text()}`);
+      }
+      const sub = await res.json();
+      return {
+        status: typeof sub.status === "string" ? sub.status : "",
+        metadata: typeof sub.metadata === "object" && sub.metadata !== null ? sub.metadata : {},
+      };
+    },
+
+    async createPerSeatPrice(input) {
+      const productForm = new URLSearchParams({
+        name: `Client Portal — ${input.plan} (per accountant seat)`,
+        "metadata[purpose]": "seat-billing",
+        "metadata[plan]": input.plan,
+      });
+      const productRes = await fetch(`${apiBase}/v1/products`, {
+        method: "POST",
+        headers: stripeHeaders(config),
+        body: productForm.toString(),
+      });
+      if (!productRes.ok) {
+        throw new Error(
+          `stripe create product failed: ${productRes.status} ${await productRes.text()}`,
+        );
+      }
+      const product = await productRes.json();
+
+      const priceForm = new URLSearchParams({
+        product: product.id,
+        unit_amount: String(input.unitAmountCents),
+        currency: input.currency,
+        nickname: `plan-${input.plan}`,
+        lookup_key: input.lookupKey,
+        "recurring[interval]": input.interval,
+      });
+      const priceRes = await fetch(`${apiBase}/v1/prices`, {
+        method: "POST",
+        headers: stripeHeaders(config),
+        body: priceForm.toString(),
+      });
+      if (!priceRes.ok) {
+        throw new Error(`stripe create price failed: ${priceRes.status} ${await priceRes.text()}`);
+      }
+      const price = await priceRes.json();
+      return { productId: product.id, priceId: price.id };
+    },
+  };
+}
+
+function stripeHeaders(config: StripeConfig): HeadersInit {
+  return {
+    authorization: `Bearer ${config.secretKey}`,
+    "content-type": "application/x-www-form-urlencoded",
   };
 }
 
