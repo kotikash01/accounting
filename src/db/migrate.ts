@@ -22,27 +22,36 @@ export const APP_ROLE = "portal_app";
 
 /** Idempotently create the restricted application role and grant table access. */
 export async function ensureAppRole(ownerUrl: string, password: string): Promise<void> {
-  const admin = postgres(ownerUrl, { max: 1 });
+  // Role creation is cluster-wide, but every caller connects to its own
+  // database — and advisory locks are database-scoped, so locks taken on
+  // different databases never serialize. Provision the role through one fixed
+  // connection to the maintenance database ("postgres"), where a cluster-wide
+  // advisory lock actually serializes parallel callers; run the per-database
+  // grants on a connection to the caller's database.
+  const maintenanceUrl = ownerUrl.replace(/\/[^/?]+(\?|$)/, "/postgres$1");
+  const maintenance = postgres(maintenanceUrl, { max: 1 });
+  const advisoryKey = 1844674407370955161n; // fixed key: app-role provisioning
   try {
-    // Parallel test files share one Postgres cluster and race the check-then-
-    // create on pg_authid's unique rolname index; a cluster-wide advisory lock
-    // serializes role provisioning. postgres.js max:1 keeps lock/unlock on the
-    // same connection.
-    const advisoryKey = "1844674407370955161"; // fixed key: app-role provisioning
-    await admin.unsafe(`SELECT pg_advisory_lock(${advisoryKey})`);
+    await maintenance.unsafe(`SELECT pg_advisory_lock(${advisoryKey})`);
     try {
-      await admin.unsafe(`DO $$ BEGIN
+      await maintenance.unsafe(`DO $$ BEGIN
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}') THEN
           CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${password}';
         END IF;
       END $$;`);
-      await admin.unsafe(`GRANT USAGE ON SCHEMA public TO ${APP_ROLE};
-        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE};
-        ALTER DEFAULT PRIVILEGES IN SCHEMA public
-          GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${APP_ROLE};`);
     } finally {
-      await admin.unsafe(`SELECT pg_advisory_unlock(${advisoryKey})`);
+      await maintenance.unsafe(`SELECT pg_advisory_unlock(${advisoryKey})`);
     }
+  } finally {
+    await maintenance.end({ timeout: 5 });
+  }
+
+  const admin = postgres(ownerUrl, { max: 1 });
+  try {
+    await admin.unsafe(`GRANT USAGE ON SCHEMA public TO ${APP_ROLE};
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE};
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${APP_ROLE};`);
   } finally {
     await admin.end({ timeout: 5 });
   }
