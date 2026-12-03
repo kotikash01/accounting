@@ -15,10 +15,6 @@ export function esc(value: unknown): string {
 /** Marked-safe wrapper: interpolating a SafeHtml renders it raw. */
 export class SafeHtml {
   constructor(readonly value: string) {}
-
-  valueOf(): string {
-    return this.value;
-  }
 }
 
 /** Escape hatch for markup the app itself authored (never user data). */

@@ -25,7 +25,7 @@ import { withFirmContext } from "./db/tenant.ts";
 
 export type PortalApp = App<PortalState>;
 
-const NAV = html`<nav><a href="/">Home</a><a href="/switch">Switch context</a></nav>`.valueOf();
+const NAV = html`<nav><a href="/">Home</a><a href="/switch">Switch context</a></nav>`;
 
 export function createApp(deps: AppDeps): PortalApp {
   const app = new App<PortalState>();
