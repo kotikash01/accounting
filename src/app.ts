@@ -7,16 +7,21 @@ import { createDocumentRequest } from "./lib/documents.ts";
 import { InvalidTransitionError, transitionDocument } from "./lib/documents.ts";
 import type { DocumentStatus } from "./db/schema.ts";
 import {
+  BillingFrozenError,
   createInvitation,
   InvalidInvitationError,
   redeemInvitation,
+  revokeInvitation,
   SeatLimitError,
 } from "./lib/invites.ts";
+import { PlanChangeError, removeFirmMember } from "./lib/billing.ts";
 import { resolveLanding } from "./lib/routing.ts";
 import { registerClientPortalRoutes } from "./routes/clientPortal.ts";
 import { registerInvoiceRoutes } from "./routes/invoices.ts";
 import { registerClientInvoiceRoutes } from "./routes/clientInvoices.ts";
 import { registerWebhookRoutes } from "./routes/webhooks.ts";
+import { registerBillingRoutes } from "./routes/billing.ts";
+import { syncSeatQuantityAfterCommit } from "./lib/billing.ts";
 import {
   type AppDeps,
   authMiddleware,
@@ -41,6 +46,7 @@ export function createApp(deps: AppDeps): PortalApp {
   registerInvoiceRoutes(app, deps);
   registerClientInvoiceRoutes(app, deps);
   registerWebhookRoutes(app, deps);
+  registerBillingRoutes(app, deps);
 
   app.all("/api/auth/*", (ctx) => deps.auth.handler(ctx.req));
 
@@ -229,6 +235,7 @@ export function createApp(deps: AppDeps): PortalApp {
           <li><a href="/f/${firm.slug}/clients">Clients</a></li>
           <li><a href="/f/${firm.slug}/documents">Documents</a></li>
           <li><a href="/f/${firm.slug}/invoices">Invoices</a></li>
+          <li><a href="/f/${firm.slug}/billing">Billing &amp; plan</a></li>
         </ul>
                 <p>${clientCount.n} client(s) on record.</p>
       `);
@@ -240,27 +247,40 @@ export function createApp(deps: AppDeps): PortalApp {
     const user = ctx.state.user!;
     return await withFirmContext(deps.db, firm.firmId, user.id, async (tx) => {
       const members = await tx.select({
+        userId: firmMemberships.userId,
         email: sql<string>`u.email`,
         role: firmMemberships.role,
         status: firmMemberships.status,
       }).from(firmMemberships).innerJoin(sql`"user" as u`, sql`u.id = ${firmMemberships.userId}`);
       const pending = await tx.select({
+        id: sql<string>`i.id`,
         email: sql<string>`i.email`,
         role: sql<string>`i.role`,
         kind: sql<string>`i.invitee_type`,
       }).from(sql`invitations as i`).where(
-        and(sql`i.used_at is null`, sql`i.revoked_at is null`),
+        and(sql`i.used_at is null`, sql`i.revoked_at is null`, sql`i.expires_at > now()`),
       );
       return page(html`
         <h1>Team — ${firm.name}</h1>${NAV}
                 <h2>Members</h2>
-                <table><tr><th>Email</th><th>Role</th><th>Status</th></tr>
+                <table><tr><th>Email</th><th>Role</th><th>Status</th><th></th></tr>
                   ${members.map((m) =>
                     html`
                       <tr>
                         <td>${m.email}</td>
                         <td>${m.role}</td>
                         <td>${m.status}</td>
+                        <td>
+                          ${m.status === "active" && m.role !== "owner"
+                            ? html`
+                              <form method="post" action="/f/${firm.slug}/team/remove"
+                                style="display:inline">
+                                <input type="hidden" name="userId" value="${m.userId}">
+                                <button type="submit">Remove</button>
+                              </form>
+                            `
+                            : ""}
+                        </td>
                       </tr>
                     `
                   )}
@@ -268,7 +288,7 @@ export function createApp(deps: AppDeps): PortalApp {
                 <h2>Pending invitations</h2>
                 ${pending.length === 0
                   ? html`<p class="muted">No pending invitations.</p>`
-                  : html`<table><tr><th>Email</th><th>Role</th><th>Type</th></tr>
+                  : html`<table><tr><th>Email</th><th>Role</th><th>Type</th><th></th></tr>
               ${
                     pending.map((i) =>
                       html`
@@ -276,6 +296,13 @@ export function createApp(deps: AppDeps): PortalApp {
                           <td>${i.email}</td>
                           <td>${i.role}</td>
                           <td>${i.kind}</td>
+                          <td>
+                            <form method="post"
+                              action="/f/${firm.slug}/team/invitations/${i.id}/revoke"
+                              style="display:inline">
+                              <button type="submit">Revoke</button>
+                            </form>
+                          </td>
                         </tr>
                       `
                     )
@@ -310,6 +337,8 @@ export function createApp(deps: AppDeps): PortalApp {
         role,
         createdBy: user.id,
       });
+      // The projection syncs AFTER the local transaction committed.
+      await syncSeatQuantityAfterCommit(deps.db, deps.stripe?.client ?? null, firm.firmId);
       const origin = new URL(ctx.req.url).origin;
       // M1 dev delivery: the link is shown to the inviting admin. Email
       // delivery and per-firm rate limits are M5 hardening work.
@@ -321,8 +350,38 @@ export function createApp(deps: AppDeps): PortalApp {
       `);
     } catch (err) {
       if (err instanceof SeatLimitError) return conflict(err.message);
+      if (err instanceof BillingFrozenError) return conflict(err.message);
       throw err;
     }
+  });
+
+  app.post("/f/:firmSlug/team/remove", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    const form = await ctx.req.formData();
+    const userId = String(form.get("userId") ?? "").trim();
+    try {
+      await removeFirmMember(deps.db, deps.stripe?.client ?? null, {
+        firmId: firm.firmId,
+        userId,
+        actorId: user.id,
+      });
+    } catch (err) {
+      if (err instanceof PlanChangeError) return badRequest(err.message);
+      throw err;
+    }
+    return redirect(`/f/${firm.slug}/team`);
+  });
+
+  app.post("/f/:firmSlug/team/invitations/:invitationId/revoke", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    await revokeInvitation(deps.db, {
+      firmId: firm.firmId,
+      invitationId: ctx.params.invitationId,
+      actorId: user.id,
+    });
+    return redirect(`/f/${firm.slug}/team`);
   });
 
   app.get("/f/:firmSlug/clients", async (ctx) => {

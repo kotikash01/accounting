@@ -76,6 +76,15 @@ export const firms = pgTable("firms", {
   /** M3: Stripe Connect (Express) account for DIRECT client charges. */
   stripeConnectAccountId: text("stripe_connect_account_id"),
   stripeConnectChargesEnabled: boolean("stripe_connect_charges_enabled").notNull().default(false),
+  /** M4: which plan config row governs seat_limit (spec: plans are config). */
+  plan: text("plan").notNull().default("starter"),
+  /** M4 billing PROJECTION: the subscription item whose quantity mirrors the
+   *  internal seat count. Never consulted by enforcement. */
+  stripeSubscriptionItemId: text("stripe_subscription_item_id"),
+  /** Last quantity successfully pushed to Stripe (reconciliation baseline). */
+  syncedSeatQuantity: integer("synced_seat_quantity"),
+  /** Past-due grace window end (verified subscription webhook sets it). */
+  graceUntil: timestamp("grace_until", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [uniqueIndex("firms_slug_idx").on(t.slug)]);
@@ -260,6 +269,21 @@ export const invoiceStatusEvents = pgTable("invoice_status_events", {
 }, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
 
 export type PaymentAttemptStatus = "initiated" | "succeeded" | "failed" | "canceled";
+
+/**
+ * GLOBAL platform config (NOT tenant-owned): the Stripe product/price that
+ * bills each plan. Seeded from the locked placeholder config in plans.ts;
+ * enforcement reads only plan seat counts, never these amounts.
+ */
+export const planPrices = pgTable("plan_prices", {
+  plan: text("plan").primaryKey(),
+  stripeProductId: text("stripe_product_id").notNull(),
+  stripePriceId: text("stripe_price_id").notNull(),
+  seats: integer("seats").notNull(),
+  unitAmountCents: integer("unit_amount_cents").notNull(),
+  currency: text("currency").notNull().default("usd"),
+  seededAt: timestamp("seeded_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const paymentAttempts = pgTable("payment_attempts", {
   firmId: uuid("firm_id").notNull(),

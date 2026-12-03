@@ -2,13 +2,20 @@ import { and, eq, isNull } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
-import { clientAccess, firmMemberships, firms, invitations, seatEvents } from "../db/schema.ts";
+import { clientAccess, firmMemberships, invitations, seatEvents } from "../db/schema.ts";
 import type { InviteeType } from "../db/schema.ts";
+import { billingBlocksInvites, internalSeatUse } from "./seats.ts";
 
 export const INVITE_TTL_DAYS = 7;
 
+/** Days a past-due firm may keep inviting before new invites freeze (M4). */
+export const GRACE_WINDOW_DAYS = 14;
+
 /** Raised when the firm is at its plan's seat limit (409 + upgrade prompt). */
 export class SeatLimitError extends Error {}
+
+/** Raised when billing is canceled or the past-due grace window has ended. */
+export class BillingFrozenError extends Error {}
 
 /** Raised for unknown, used, revoked, or expired tokens — one opaque error. */
 export class InvalidInvitationError extends Error {}
@@ -36,7 +43,12 @@ export interface CreateInvitationInput {
 /**
  * Create an invitation. Seat accounting runs inside ONE transaction that locks
  * the firm row first: pending internal invitations reserve a seat, so two
- * concurrent invites cannot both observe the last free seat (spec, Seat billing).
+ * concurrent invites cannot both observe the last free seat (spec, Seat
+ * billing). Capacity is re-checked at acceptance (redeemInvitation).
+ *
+ * This is the authorization point — the local entitlement snapshot decides,
+ * never Stripe. The Stripe quantity projection is synced by the CALLER after
+ * this commits (see billing.syncSeatQuantityAfterCommit).
  */
 export async function createInvitation(
   db: Db,
@@ -49,8 +61,15 @@ export async function createInvitation(
   return await db.transaction(async (tx) => {
     await tx.execute(sql`select set_config('app.firm_id', ${input.firmId}, true)`);
 
+    const seatUse = await internalSeatUse(tx, input.firmId);
+    if (billingBlocksInvites(seatUse)) {
+      throw new BillingFrozenError(
+        "Billing is past due and the grace window has ended — new invitations are frozen. " +
+          "Update payment in Billing to continue.",
+      );
+    }
+
     if (input.inviteeType === "internal") {
-      const seatUse = await internalSeatUse(tx, input.firmId);
       if (seatUse.used >= seatUse.limit) {
         throw new SeatLimitError(
           `Seat limit reached (${seatUse.used}/${seatUse.limit}); upgrade the plan to invite more accountants.`,
@@ -82,35 +101,38 @@ export async function createInvitation(
   });
 }
 
-interface SeatUse {
-  used: number;
-  limit: number;
-}
-
-async function internalSeatUse(
-  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-  firmId: string,
-): Promise<SeatUse> {
-  // Lock the firm row: serializes concurrent seat checks on the same firm.
-  const [firm] = await tx.select({ seatLimit: firms.seatLimit }).from(firms).where(
-    eq(firms.id, firmId),
-  ).for("update");
-  if (!firm) throw new InvalidInvitationError("firm not found");
-
-  const [memberCount] = await tx.select({ n: sql<number>`count(*)::int` })
-    .from(firmMemberships)
-    .where(and(eq(firmMemberships.firmId, firmId), eq(firmMemberships.status, "active")));
-
-  const [inviteCount] = await tx.select({ n: sql<number>`count(*)::int` })
-    .from(invitations)
-    .where(and(
-      eq(invitations.firmId, firmId),
-      eq(invitations.inviteeType, "internal"),
-      isNull(invitations.usedAt),
-      isNull(invitations.revokedAt),
-    ));
-
-  return { used: memberCount.n + inviteCount.n, limit: firm.seatLimit };
+/**
+ * Revoke a pending invitation: the reserved seat is released immediately
+ * (the seat count reads revoked_at), so capacity re-opens for the next
+ * invite. Idempotent — revoking twice changes nothing.
+ */
+export async function revokeInvitation(
+  db: Db,
+  input: { firmId: string; invitationId: string; actorId: string },
+): Promise<boolean> {
+  return await db.transaction(async (tx) => {
+    await tx.execute(sql`select set_config('app.firm_id', ${input.firmId}, true)`);
+    const updated = await tx.update(invitations)
+      .set({ revokedAt: new Date() })
+      .where(and(
+        eq(invitations.firmId, input.firmId),
+        eq(invitations.id, input.invitationId),
+        isNull(invitations.revokedAt),
+        isNull(invitations.usedAt),
+      ))
+      .returning({ id: invitations.id });
+    if (updated.length === 0) return false;
+    const seatUse = await internalSeatUse(tx, input.firmId);
+    await tx.insert(seatEvents).values({
+      firmId: input.firmId,
+      change: 0,
+      fromCount: seatUse.used,
+      toCount: seatUse.used,
+      reason: "invitation_revoked",
+      actorId: input.actorId,
+    });
+    return true;
+  });
 }
 
 /**
@@ -148,7 +170,13 @@ export async function redeemInvitation(
     await tx.execute(sql`select set_config('app.firm_id', ${invitation.firmId}, true)`);
 
     if (invitation.inviteeType === "internal") {
-      const seatUse = await internalSeatUse(tx, invitation.firmId);
+      // The invitation being redeemed already reserves a seat — exclude it
+      // from the pending count so acceptance is a reservation→membership
+      // conversion (net zero), not a double count.
+      const seatUse = await internalSeatUse(tx, invitation.firmId, invitation.id);
+      if (billingBlocksInvites(seatUse)) {
+        throw new BillingFrozenError("billing frozen — new seats are suspended");
+      }
       if (seatUse.used >= seatUse.limit) {
         throw new SeatLimitError("seat limit reached before acceptance");
       }
@@ -185,3 +213,7 @@ export async function redeemInvitation(
     return { firmId: invitation.firmId, inviteeType: invitation.inviteeType };
   });
 }
+
+// Re-exported for callers that treat seat enforcement as one concern; the
+// definitions live in seats.ts (internalSeatUse is shared with billing.ts).
+export { internalSeatUse } from "./seats.ts";

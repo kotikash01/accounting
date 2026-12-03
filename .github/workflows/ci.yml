@@ -40,6 +40,10 @@ jobs:
       S3_ACCESS_KEY_ID: minioadmin
       S3_SECRET_ACCESS_KEY: minioadmin
       S3_BUCKET: portal-documents-test
+      # Stripe test mode against stripe-mock (no live Stripe in CI).
+      STRIPE_SECRET_KEY: sk_test_ci_placeholder
+      STRIPE_API_BASE: http://localhost:12111
+      STRIPE_WEBHOOK_SECRET: whsec_test_secret_m3
 
     steps:
       - uses: actions/checkout@v4
@@ -65,6 +69,24 @@ jobs:
           done
           [ "$up" = true ] || { echo "MinIO never came up"; docker logs minio; exit 1; }
           docker logs minio | tail -20
+
+      # stripe-mock: a Stripe-shaped REST server for the M4 wire-format tests
+      # (subscription-item quantity sync, checkout/price lifecycle) — test mode
+      # with zero live Stripe calls.
+      - name: Start stripe-mock
+        run: |
+          docker run -d --name stripe-mock -p 12111:12111 stripemock/stripe-mock:latest
+          up=false
+          for i in $(seq 1 60); do
+            if (exec 3<>/dev/tcp/localhost/12111) 2>/dev/null; then
+              exec 3>&- 3<&- || true
+              echo "stripe-mock is up after ${i}s"
+              up=true
+              break
+            fi
+            sleep 1
+          done
+          [ "$up" = true ] || { echo "stripe-mock never came up"; docker logs stripe-mock; exit 1; }
 
       - uses: denoland/setup-deno@v2
         with:

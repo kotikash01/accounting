@@ -23,7 +23,13 @@ export interface Harness {
   /** Owner connection URL (migrations, role checks). Never used by app code. */
   adminUrl: string;
   /** Present only in the Stripe harness (getStripeHarness). */
-  stripe: { webhookSecret: string; calls: object[] } | null;
+  stripe: {
+    client: StripeClient;
+    webhookSecret: string;
+    calls: object[];
+    /** Test-controlled subscription state for retrieveSubscription lookups. */
+    subscriptionStates: Map<string, { status: string; metadata: Record<string, string> }>;
+  } | null;
 }
 
 let harnessPromise: Promise<Harness> | null = null;
@@ -47,15 +53,59 @@ export function getHarness(): Promise<Harness> {
  * for signing test webhook payloads.
  */
 export function getStripeHarness(): Promise<Harness> {
-  stripeHarnessPromise ??= initHarness((calls) => ({
-    createInvoiceCheckoutSession(input) {
-      calls.push({ ...input });
-      return Promise.resolve({
-        sessionId: `cs_test_${calls.length}`,
-        url: `https://checkout.stripe.com/c/test-session-${calls.length}`,
-      });
-    },
-  }));
+  const subscriptionStates = new Map<
+    string,
+    { status: string; metadata: Record<string, string> }
+  >();
+  stripeHarnessPromise ??= initHarness(
+    (calls) => ({
+      createInvoiceCheckoutSession(input) {
+        calls.push({ op: "createInvoiceCheckoutSession", ...input });
+        return Promise.resolve({
+          sessionId: `cs_test_${calls.length}`,
+          url: `https://checkout.stripe.com/c/test-session-${calls.length}`,
+        });
+      },
+      createCustomer(input) {
+        calls.push({ op: "createCustomer", ...input });
+        return Promise.resolve({ customerId: `cus_test_${calls.length}` });
+      },
+      createSubscriptionCheckoutSession(input) {
+        calls.push({ op: "createSubscriptionCheckoutSession", ...input });
+        return Promise.resolve({
+          sessionId: `cs_sub_test_${calls.length}`,
+          url: `https://checkout.stripe.com/c/sub-test-${calls.length}`,
+        });
+      },
+      updateSubscriptionItemQuantity(input) {
+        calls.push({ op: "updateSubscriptionItemQuantity", ...input });
+        return Promise.resolve({
+          itemId: input.subscriptionItemId,
+          quantity: input.quantity,
+        });
+      },
+      retrieveSubscriptionItem(subscriptionItemId: string) {
+        calls.push({ op: "retrieveSubscriptionItem", subscriptionItemId });
+        // Reported quantity 0 makes drift detectable: local use > 0 must
+        // surface as a drift finding, never silently pass.
+        return Promise.resolve({ quantity: 0, priceId: null });
+      },
+      retrieveSubscription(subscriptionId: string) {
+        calls.push({ op: "retrieveSubscription", subscriptionId });
+        const state = subscriptionStates.get(subscriptionId) ??
+          { status: "active", metadata: {} };
+        return Promise.resolve(state);
+      },
+      createPerSeatPrice(input) {
+        calls.push({ op: "createPerSeatPrice", ...input });
+        return Promise.resolve({
+          productId: `prod_test_${calls.length}`,
+          priceId: `price_test_${calls.length}`,
+        });
+      },
+    }),
+    subscriptionStates,
+  );
   return stripeHarnessPromise;
 }
 
@@ -68,7 +118,13 @@ function testDbName(): string {
 }
 
 async function initHarness(
-  stripeSessionFactory: ((calls: object[]) => StripeClient) | null,
+  stripeSessionFactory:
+    | ((
+      calls: object[],
+      subscriptionStates: Map<string, { status: string; metadata: Record<string, string> }>,
+    ) => StripeClient)
+    | null,
+  subscriptionStates: Map<string, { status: string; metadata: Record<string, string> }> = new Map(),
 ): Promise<Harness> {
   const adminUrl = envOr("MIGRATION_DATABASE_URL");
   const dbName = testDbName();
@@ -101,7 +157,7 @@ async function initHarness(
   const stripeCalls: object[] = [];
   const stripe = stripeSessionFactory
     ? {
-      client: stripeSessionFactory(stripeCalls) as StripeClient,
+      client: stripeSessionFactory(stripeCalls, subscriptionStates),
       webhookSecret: STRIPE_WEBHOOK_SECRET,
     }
     : null;
@@ -113,7 +169,14 @@ async function initHarness(
     magicLinks,
     storage,
     adminUrl: fileAdminUrl,
-    stripe: stripe ? { webhookSecret: STRIPE_WEBHOOK_SECRET, calls: stripeCalls } : null,
+    stripe: stripe
+      ? {
+        client: stripe.client,
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        calls: stripeCalls,
+        subscriptionStates,
+      }
+      : null,
   };
 }
 

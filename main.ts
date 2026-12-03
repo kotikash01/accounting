@@ -4,6 +4,7 @@ import { createApp, type PortalApp } from "./src/app.ts";
 import { envOr } from "./src/lib/env.ts";
 import { createStorage } from "./src/storage/storage.ts";
 import { createStripeClient, stripeConfigFromEnv } from "./src/lib/payments.ts";
+import { seedPlanPrices } from "./src/lib/billing.ts";
 import "@std/dotenv/load";
 
 const db: Db = createDb(envOr("DATABASE_URL"));
@@ -34,6 +35,13 @@ const stripeConfig = stripeConfigFromEnv();
 const stripe = stripeConfig
   ? { client: createStripeClient(stripeConfig), webhookSecret: stripeConfig.webhookSecret }
   : null;
+
+// M4: seed the per-plan Stripe prices from the locked placeholder config
+// (idempotent — plans already in plan_prices are skipped). With Stripe unset,
+// billing runs local-only and the billing page says so.
+if (stripe) {
+  await seedPlanPrices(db, stripe.client);
+}
 
 const app: PortalApp = createApp({ db, auth, storage, stripe });
 
