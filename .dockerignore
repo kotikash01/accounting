@@ -1,0 +1,8 @@
+.git
+tests/
+docs/
+.github/
+.env
+.env.*
+*.md
+!README.md

@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: portal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    # R2-compatible object storage stand-in (project convention): the storage
+    # round-trip test proves the production presigning path. MinIO removed its
+    # public images from Docker Hub and privatized quay.io, so this uses the
+    # Chainguard build — which has no default CMD and no shell/mc — hence a
+    # backgrounded TCP wait loop instead of a container health check.
+    env:
+      # The app connects as the RESTRICTED portal_app role so RLS is genuinely
+      # exercised; migrations use the superuser connection.
+      DATABASE_URL: postgresql://portal_app:portal_app_dev@localhost:5432/portal_test
+      MIGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/portal_test
+      APP_URL: http://localhost:8000
+      AUTH_SECRET: ci-secret-not-for-production
+      S3_ENDPOINT: http://localhost:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: minioadmin
+      S3_SECRET_ACCESS_KEY: minioadmin
+      S3_BUCKET: portal-documents-test
+      # Stripe test mode against stripe-mock (no live Stripe in CI).
+      # Key must look real: stripe-mock rejects suffixes with underscores
+      # (sk_test_ci_placeholder -> 401), so it uses [a-zA-Z0-9]+ after sk_test_.
+      STRIPE_SECRET_KEY: sk_test_ci000000000000000000000000
+      STRIPE_API_BASE: http://localhost:12111
+      STRIPE_WEBHOOK_SECRET: whsec_test_secret_m3
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Chainguard's MinIO image (entrypoint /usr/bin/minio, no default CMD,
+      # no shell) cannot run as a GitHub Actions service container, so start
+      # it explicitly and wait for the S3 port from the job container.
+      - name: Start MinIO (S3-compatible, R2 stand-in)
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            cgr.dev/chainguard/minio:latest-dev@sha256:9dde5172364f59fff9e079c9472350368e7d7bec9501fda4fb8325b165f583ae \
+            server /data
+          up=false
+          for i in $(seq 1 60); do
+            if (exec 3<>/dev/tcp/localhost/9000) 2>/dev/null; then
+              exec 3>&- 3<&- || true
+              echo "MinIO is up after ${i}s"
+              up=true
+              break
+            fi
+            sleep 1
+          done
+          [ "$up" = true ] || { echo "MinIO never came up"; docker logs minio; exit 1; }
+          docker logs minio | tail -20
+
+      # stripe-mock: a Stripe-shaped REST server for the M4 wire-format tests
+      # (subscription-item quantity sync, checkout/price lifecycle) — test mode
+      # with zero live Stripe calls.
+      - name: Start stripe-mock
+        run: |
+          docker run -d --name stripe-mock -p 12111:12111 stripemock/stripe-mock:v0.110.0
+          up=false
+          for i in $(seq 1 60); do
+            if (exec 3<>/dev/tcp/localhost/12111) 2>/dev/null; then
+              exec 3>&- 3<&- || true
+              echo "stripe-mock is up after ${i}s"
+              up=true
+              break
+            fi
+            sleep 1
+          done
+          [ "$up" = true ] || { echo "stripe-mock never came up"; docker logs stripe-mock; exit 1; }
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Format check
+        run: deno fmt --check
+
+      - name: Lint
+        run: deno lint
+
+      - name: Type check
+        run: deno task check
+
+      - name: Test (real Postgres, RLS enforced)
+        run: deno task test
