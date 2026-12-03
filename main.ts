@@ -3,6 +3,7 @@ import { createAuth } from "./src/auth/auth.ts";
 import { createApp, type PortalApp } from "./src/app.ts";
 import { envOr } from "./src/lib/env.ts";
 import { createStorage } from "./src/storage/storage.ts";
+import { createStripeClient, stripeConfigFromEnv } from "./src/lib/payments.ts";
 import "@std/dotenv/load";
 
 const db: Db = createDb(envOr("DATABASE_URL"));
@@ -26,7 +27,15 @@ const auth = createAuth({
   },
 });
 
-const app: PortalApp = createApp({ db, auth, storage });
+// M3: Stripe (test mode by default — live keys are a production concern).
+// Null when STRIPE_SECRET_KEY is unset: the Pay UI explains and the webhook
+// route answers 501 instead of half-working.
+const stripeConfig = stripeConfigFromEnv();
+const stripe = stripeConfig
+  ? { client: createStripeClient(stripeConfig), webhookSecret: stripeConfig.webhookSecret }
+  : null;
+
+const app: PortalApp = createApp({ db, auth, storage, stripe });
 
 // Dev/CI convenience: the bucket must exist before the first upload. R2
 // buckets pre-exist in production, so a failure here is fatal by design.

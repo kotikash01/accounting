@@ -5,6 +5,7 @@ import { type Auth, createAuth } from "../src/auth/auth.ts";
 import { createDb, type Db } from "../src/db/client.ts";
 import { ensureAppRole, runMigrations } from "../src/db/migrate.ts";
 import { envOr } from "../src/lib/env.ts";
+import type { StripeClient } from "../src/lib/payments.ts";
 
 export interface CapturedMagicLink {
   email: string;
@@ -21,9 +22,12 @@ export interface Harness {
   storage: ReturnType<typeof createTestStorage>;
   /** Owner connection URL (migrations, role checks). Never used by app code. */
   adminUrl: string;
+  /** Present only in the Stripe harness (getStripeHarness). */
+  stripe: { webhookSecret: string; calls: object[] } | null;
 }
 
 let harnessPromise: Promise<Harness> | null = null;
+let stripeHarnessPromise: Promise<Harness> | null = null;
 
 /**
  * One harness per test process: a FRESH per-file database, real Postgres,
@@ -32,9 +36,30 @@ let harnessPromise: Promise<Harness> | null = null;
  * gets its own database so suites cannot truncate or migrate under each other.
  */
 export function getHarness(): Promise<Harness> {
-  harnessPromise ??= initHarness();
+  harnessPromise ??= initHarness(null);
   return harnessPromise;
 }
+
+/**
+ * Same, but the app is wired with a FAKE Stripe client that records the
+ * exact form fields sent to the Stripe API (M3 tests assert the direct-charge
+ * headers and that no application fee is applied) and a fixed webhook secret
+ * for signing test webhook payloads.
+ */
+export function getStripeHarness(): Promise<Harness> {
+  stripeHarnessPromise ??= initHarness((calls) => ({
+    createInvoiceCheckoutSession(input) {
+      calls.push({ ...input });
+      return Promise.resolve({
+        sessionId: `cs_test_${calls.length}`,
+        url: `https://checkout.stripe.com/c/test-session-${calls.length}`,
+      });
+    },
+  }));
+  return stripeHarnessPromise;
+}
+
+const STRIPE_WEBHOOK_SECRET = "whsec_test_secret_m3";
 
 /** Derive an isolated database name from the test file being run. */
 function testDbName(): string {
@@ -42,7 +67,9 @@ function testDbName(): string {
   return `portal_test_${file.replace(/\.test\.ts$/, "").replace(/\W/g, "_")}`;
 }
 
-async function initHarness(): Promise<Harness> {
+async function initHarness(
+  stripeSessionFactory: ((calls: object[]) => StripeClient) | null,
+): Promise<Harness> {
   const adminUrl = envOr("MIGRATION_DATABASE_URL");
   const dbName = testDbName();
   const swapDb = (url: string) => url.replace(/\/[^/?]+$/, `/${dbName}`);
@@ -71,8 +98,23 @@ async function initHarness(): Promise<Harness> {
     },
   });
   const storage = createTestStorage();
-  const app = createApp({ db, auth, storage });
-  return { db, auth, app, magicLinks, storage, adminUrl: fileAdminUrl };
+  const stripeCalls: object[] = [];
+  const stripe = stripeSessionFactory
+    ? {
+      client: stripeSessionFactory(stripeCalls) as StripeClient,
+      webhookSecret: STRIPE_WEBHOOK_SECRET,
+    }
+    : null;
+  const app = createApp({ db, auth, storage, stripe });
+  return {
+    db,
+    auth,
+    app,
+    magicLinks,
+    storage,
+    adminUrl: fileAdminUrl,
+    stripe: stripe ? { webhookSecret: STRIPE_WEBHOOK_SECRET, calls: stripeCalls } : null,
+  };
 }
 
 /**

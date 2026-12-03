@@ -2,6 +2,8 @@ import {
   bigint,
   boolean,
   integer,
+  jsonb,
+  numeric,
   pgTable,
   primaryKey,
   text,
@@ -71,6 +73,9 @@ export const firms = pgTable("firms", {
   billingStatus: text("billing_status").notNull().default("active"),
   stripeCustomerId: text("stripe_customer_id"),
   stripeSubscriptionId: text("stripe_subscription_id"),
+  /** M3: Stripe Connect (Express) account for DIRECT client charges. */
+  stripeConnectAccountId: text("stripe_connect_account_id"),
+  stripeConnectChargesEnabled: boolean("stripe_connect_charges_enabled").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [uniqueIndex("firms_slug_idx").on(t.slug)]);
@@ -207,3 +212,81 @@ export const documentStatusEvents = pgTable("document_status_events", {
   actorId: text("actor_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+// M3: invoices ----------------------------------------------------------------
+
+export type InvoiceStatus = "draft" | "sent" | "viewed" | "paid" | "void";
+
+export const invoices = pgTable("invoices", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  clientId: uuid("client_id").notNull(),
+  invoiceNumber: text("invoice_number").notNull(),
+  status: text("status").$type<InvoiceStatus>().notNull().default("draft"),
+  currency: text("currency").notNull().default("usd"),
+  dueDate: text("due_date").notNull(), // ISO date (YYYY-MM-DD) — time-derived overdue math
+  totalCents: integer("total_cents").notNull(),
+  sentAt: timestamp("sent_at", { withTimezone: true }),
+  viewedAt: timestamp("viewed_at", { withTimezone: true }),
+  paidAt: timestamp("paid_at", { withTimezone: true }),
+  voidedAt: timestamp("voided_at", { withTimezone: true }),
+  voidReason: text("void_reason"),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+export const invoiceLineItems = pgTable("invoice_line_items", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  invoiceId: uuid("invoice_id").notNull(),
+  position: integer("position").notNull(),
+  description: text("description").notNull(),
+  quantity: numeric("quantity", { precision: 12, scale: 2 }).notNull().default("1"),
+  unitAmountCents: integer("unit_amount_cents").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+/** Append-only invoice audit. Never updated, never deleted. */
+export const invoiceStatusEvents = pgTable("invoice_status_events", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  invoiceId: uuid("invoice_id").notNull(),
+  fromStatus: text("from_status").$type<InvoiceStatus | null>(),
+  toStatus: text("to_status").$type<InvoiceStatus>().notNull(),
+  reason: text("reason"),
+  actorId: text("actor_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+export type PaymentAttemptStatus = "initiated" | "succeeded" | "failed" | "canceled";
+
+export const paymentAttempts = pgTable("payment_attempts", {
+  firmId: uuid("firm_id").notNull(),
+  id: uuid("id").notNull().defaultRandom(),
+  invoiceId: uuid("invoice_id").notNull(),
+  stripeSessionId: text("stripe_session_id"),
+  stripePaymentIntentId: text("stripe_payment_intent_id"),
+  status: text("status").$type<PaymentAttemptStatus>().notNull().default("initiated"),
+  amountCents: integer("amount_cents").notNull(),
+  currency: text("currency").notNull(),
+  errorMessage: text("error_message"),
+  initiatedBy: text("initiated_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.firmId, t.id] })]);
+
+/**
+ * Platform-side Stripe webhook dedupe (NOT tenant-owned): the event id is the
+ * PRIMARY KEY, so a replayed webhook fails the insert and is a no-op. It
+ * deliberately carries no firm_id — tenant context for processing is
+ * recovered from our own signed metadata, never from request fields.
+ */
+export const stripeEvents = pgTable("stripe_events", {
+  eventId: text("event_id").primaryKey(),
+  type: text("type").notNull(),
+  payload: jsonb("payload"),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+  processedAt: timestamp("processed_at", { withTimezone: true }),
+  processingError: text("processing_error"),
+});
