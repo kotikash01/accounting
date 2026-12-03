@@ -24,15 +24,25 @@ export const APP_ROLE = "portal_app";
 export async function ensureAppRole(ownerUrl: string, password: string): Promise<void> {
   const admin = postgres(ownerUrl, { max: 1 });
   try {
-    await admin.unsafe(`DO $$ BEGIN
-      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}') THEN
-        CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${password}';
-      END IF;
-    END $$;`);
-    await admin.unsafe(`GRANT USAGE ON SCHEMA public TO ${APP_ROLE};
-      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE};
-      ALTER DEFAULT PRIVILEGES IN SCHEMA public
-        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${APP_ROLE};`);
+    // Parallel test files share one Postgres cluster and race the check-then-
+    // create on pg_authid's unique rolname index; a cluster-wide advisory lock
+    // serializes role provisioning. postgres.js max:1 keeps lock/unlock on the
+    // same connection.
+    const advisoryKey = "1844674407370955161"; // fixed key: app-role provisioning
+    await admin.unsafe(`SELECT pg_advisory_lock(${advisoryKey})`);
+    try {
+      await admin.unsafe(`DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}') THEN
+          CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${password}';
+        END IF;
+      END $$;`);
+      await admin.unsafe(`GRANT USAGE ON SCHEMA public TO ${APP_ROLE};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE};
+        ALTER DEFAULT PRIVILEGES IN SCHEMA public
+          GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${APP_ROLE};`);
+    } finally {
+      await admin.unsafe(`SELECT pg_advisory_unlock(${advisoryKey})`);
+    }
   } finally {
     await admin.end({ timeout: 5 });
   }
