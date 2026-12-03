@@ -77,7 +77,7 @@ jobs:
       # with zero live Stripe calls.
       - name: Start stripe-mock
         run: |
-          docker run -d --name stripe-mock -p 12111:12111 stripemock/stripe-mock:latest
+          docker run -d --name stripe-mock -p 12111:12111 stripemock/stripe-mock:v0.110.0
           up=false
           for i in $(seq 1 60); do
             if (exec 3<>/dev/tcp/localhost/12111) 2>/dev/null; then
