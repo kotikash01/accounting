@@ -19,9 +19,61 @@ import { and, desc, eq } from "drizzle-orm";
 import { getSessionUser } from "../auth/session.ts";
 import { clientAccess, documentRequests, documents, firms } from "../db/schema.ts";
 import { withUserContext } from "../db/tenant.ts";
-import { html, json, notFound, page, type SafeHtml } from "../http/html.ts";
+import { html, json, notFound, page, raw } from "../http/html.ts";
 import { authorizeDownload, finalizeUpload, UploadValidationError } from "../lib/documents.ts";
 import { isMimeAllowed, isSizeAllowed, MAX_UPLOAD_BYTES } from "../storage/magic.ts";
+
+/**
+ * Browser upload driver for the form above: the file goes straight from the
+ * browser to storage via the short-lived presigned PUT (spec: "uploads go
+ * client-to-R2 directly, never through the app"); the app only mints the
+ * URL and later records validated metadata. Same JSON endpoints the test
+ * suite exercises.
+ */
+const DIRECT_UPLOAD_SCRIPT = `
+document.querySelectorAll("form[data-start]").forEach((form) => {
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const status = form.querySelector(".status");
+    const file = form.querySelector('input[type="file"]').files[0];
+    try {
+      status.textContent = "Requesting a secure upload link\u2026";
+      const start = await fetch(form.dataset.start, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name,
+          claimedMime: file.type || "",
+          sizeBytes: file.size,
+        }),
+      });
+      if (!start.ok) throw new Error((await start.json()).error ?? "Upload failed.");
+      const intent = await start.json();
+      status.textContent = "Uploading directly to secure storage\u2026";
+      const put = await fetch(intent.uploadUrl, { method: "PUT", body: file });
+      if (!put.ok) throw new Error("Upload to storage failed \u2014 please retry.");
+      status.textContent = "Finishing up\u2026";
+      const done = await fetch(form.dataset.complete, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          objectKey: intent.objectKey,
+          filename: file.name,
+          claimedMime: file.type || "",
+          sizeBytes: file.size,
+          docType: form.docType.value,
+          description: form.description.value,
+          requestId: form.requestId.value || null,
+        }),
+      });
+      if (!done.ok) throw new Error((await done.json()).error ?? "Upload failed.");
+      location.href = form.dataset.redirect;
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+});
+`;
 import type { AppDeps, PortalState } from "../middleware/tenant.ts";
 import type { PortalApp } from "../app.ts";
 
@@ -275,8 +327,10 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
           }
           </table>`}
         <h2>Upload a document</h2>
-        <form method="post" action="/c/${ctx.params.firmSlug}/upload">
-          <label>File <input type="file" name="file" required></label>
+        <form data-start="/c/${ctx.params.firmSlug}/uploads/start"
+          data-complete="/c/${ctx.params.firmSlug}/uploads/complete"
+          data-redirect="/c/${ctx.params.firmSlug}">
+          <label>File <input type="file" name="file" required accept=".pdf,.png,.jpg,.jpeg"></label>
           <label>Type
             <select name="docType">
               <option value="tax_return">Tax return</option>
@@ -294,8 +348,14 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
               )}
             </select>
           </label>
+          <p class="status muted"></p>
           <button type="submit">Upload</button>
         </form>
+        <p class="muted">PDF, PNG or JPEG up to
+          ${Math.floor(MAX_UPLOAD_BYTES / (1024 * 1024))} MB. Files upload
+          directly to secure storage and are checked before your firm sees
+          them.</p>
+        <script>${raw(DIRECT_UPLOAD_SCRIPT)}</script>
         <h2>Your uploads</h2>
         ${uploads.length === 0
           ? html`<p class="muted">No uploads yet.</p>`
@@ -318,53 +378,6 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
           </table>`}
       `);
     });
-  });
-
-  // Upload (browser form): the file posts to the app, which puts it to the
-  // bucket under a server-generated key and finalizes — same authorization
-  // and validation path as the client-direct JSON flow below.
-  app.post("/c/:firmSlug/upload", async (ctx) => {
-    const scope = ctx.state.clientScope!;
-    const user = ctx.state.user!;
-    const form = await ctx.req.formData();
-    const file = form.get("file");
-    if (!(file instanceof File)) return page(errorPage("A file is required."), 400);
-    const docType = String(form.get("docType") ?? "other").trim() || "other";
-    const description = String(form.get("description") ?? "").trim() || null;
-    const requestId = String(form.get("requestId") ?? "").trim() || null;
-
-    if (!isSizeAllowed(file.size)) {
-      return page(errorPage(`File must be at most ${MAX_UPLOAD_BYTES} bytes.`), 400);
-    }
-    const claimedMime = file.type || "application/octet-stream";
-    if (!isMimeAllowed(claimedMime)) {
-      return page(errorPage("Only PDF, PNG and JPEG files are accepted."), 400);
-    }
-
-    const fileId = crypto.randomUUID();
-    const objectKey = `firms/${scope.firmId}/files/${fileId}`;
-    await deps.storage.putObject(objectKey, new Uint8Array(await file.arrayBuffer()), claimedMime);
-
-    try {
-      await finalizeUpload(deps.db, deps.storage, {
-        firmId: scope.firmId,
-        clientId: scope.clientId,
-        requestId,
-        documentId: null,
-        docType,
-        description,
-        filename: file.name,
-        sizeBytes: file.size,
-        objectKey,
-        uploadedBy: user.id,
-      });
-    } catch (err) {
-      if (err instanceof UploadValidationError) {
-        return page(errorPage(err.message), 400);
-      }
-      throw err;
-    }
-    return new Response(null, { status: 302, headers: { location: `/c/${ctx.params.firmSlug}` } });
   });
 
   // Client-direct upload, step 1: presigned PUT (JSON).
@@ -409,12 +422,4 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
     if (!download) return notFound();
     return new Response(null, { status: 302, headers: { location: download.url } });
   });
-}
-
-function errorPage(message: string): SafeHtml {
-  return html`
-    <h1>Upload failed</h1>
-    <p class="error">${message}</p>
-    <p><a href="/portal">Back to your portal</a></p>
-  `;
 }

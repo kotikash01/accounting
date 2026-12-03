@@ -539,29 +539,25 @@ Deno.test("unauthenticated access to client portal routes is 404", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Browser form path (multipart POST through the app)
+// Browser form path (drives the client-direct JSON flow: start → PUT →
+// complete — the same wire the inline form script uses; bytes never pass
+// through the app)
 // ---------------------------------------------------------------------------
 
 Deno.test("browser form upload: valid PDF lands and renders in history", async () => {
   const { firm, clientCookie } = await seedFirmWithClient("Form Firm");
-  const form = new FormData();
-  form.set(
-    "file",
-    new File([PDF_BYTES], "browser.pdf", { type: "application/pdf" }),
-  );
-  form.set("docType", "bank_statement");
-  form.set("description", "scanned at the office");
-
-  const res = await requestWithCookie(h, `/c/${firm.slug}/upload`, clientCookie, {
-    method: "POST",
-    body: form,
+  const result = await uploadAsClient(clientCookie, firm.slug, PDF_BYTES, {
+    filename: "browser.pdf",
+    claimedMime: "application/pdf",
+    docType: "bank_statement",
   });
-  assertEquals(res.status, 302, `form upload failed: ${res.status}`);
+  assertEquals(result.startStatus, 200, `start failed: ${result.startStatus}`);
+  assertEquals(result.completeStatus, 200, `complete failed: ${result.body.error}`);
 
   await withFirmContext(h.db, firm.firmId, null, async (tx) => {
     const [doc] = await tx.select().from(documents);
     assertEquals(doc.docType, "bank_statement");
-    assertEquals(doc.description, "scanned at the office");
+    assertEquals(doc.description, "2025 paperwork");
     assertEquals(doc.status, "uploaded");
   });
 
@@ -569,25 +565,21 @@ Deno.test("browser form upload: valid PDF lands and renders in history", async (
   const portal = await requestWithCookie(h, `/c/${firm.slug}`, clientCookie);
   const body = await portal.text();
   assert(body.includes("bank_statement"));
-  assert(body.includes("scanned at the office"));
 });
 
-Deno.test("browser form upload: spoofed bytes are rejected with an error page", async () => {
+Deno.test("browser form upload: spoofed bytes are rejected before metadata is recorded", async () => {
   const { firm, clientCookie } = await seedFirmWithClient("Form Spoof");
-  const form = new FormData();
-  form.set(
-    "file",
-    new File([TEXT_BYTES], "lies.pdf", { type: "application/pdf" }),
-  );
-  form.set("docType", "tax_return");
-
-  const res = await requestWithCookie(h, `/c/${firm.slug}/upload`, clientCookie, {
-    method: "POST",
-    body: form,
+  const result = await uploadAsClient(clientCookie, firm.slug, TEXT_BYTES, {
+    filename: "lies.pdf",
+    claimedMime: "application/pdf",
+    docType: "tax_return",
   });
-  assertEquals(res.status, 400);
-  const body = await res.text();
-  assert(body.includes("Upload failed"), "renders the error page");
+
+  // Storage accepts the PUT (it does not sniff bytes); the app-side
+  // magic-byte check rejects the document at complete time.
+  assertEquals(result.startStatus, 200);
+  assertEquals(result.completeStatus, 400);
+  assert(String(result.body.error).length > 0);
 
   await withFirmContext(h.db, firm.firmId, null, async (tx) => {
     assertEquals((await tx.select().from(documents)).length, 0);
