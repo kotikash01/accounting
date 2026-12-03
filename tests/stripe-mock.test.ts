@@ -87,11 +87,15 @@ Deno.test({
         "metadata[firm_id]": "firm_mock_sync",
       }).toString(),
     });
+    // Read the body ONCE: assert's message argument evaluates eagerly, so
+    // inlining `await createRes.text()` there would consume the body and the
+    // json() below would throw "Body already consumed" even on success.
+    const createBody = await createRes.text();
     assert(
       createRes.ok,
-      `subscription create failed: ${createRes.status} ${await createRes.text()}`,
+      `subscription create failed: ${createRes.status} ${createBody}`,
     );
-    const subscription = await createRes.json();
+    const subscription = JSON.parse(createBody);
     const itemId = subscription?.items?.data?.[0]?.id;
     assert(typeof itemId === "string" && itemId.startsWith("si_"), "subscription item id shape");
 

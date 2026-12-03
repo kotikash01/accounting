@@ -41,7 +41,9 @@ jobs:
       S3_SECRET_ACCESS_KEY: minioadmin
       S3_BUCKET: portal-documents-test
       # Stripe test mode against stripe-mock (no live Stripe in CI).
-      STRIPE_SECRET_KEY: sk_test_ci_placeholder
+      # Key must look real: stripe-mock rejects suffixes with underscores
+      # (sk_test_ci_placeholder -> 401), so it uses [a-zA-Z0-9]+ after sk_test_.
+      STRIPE_SECRET_KEY: sk_test_ci000000000000000000000000
       STRIPE_API_BASE: http://localhost:12111
       STRIPE_WEBHOOK_SECRET: whsec_test_secret_m3
 
