@@ -22,6 +22,7 @@ import { withUserContext } from "../db/tenant.ts";
 import { html, json, notFound, page, raw } from "../http/html.ts";
 import { authorizeDownload, finalizeUpload, UploadValidationError } from "../lib/documents.ts";
 import { isMimeAllowed, isSizeAllowed, MAX_UPLOAD_BYTES } from "../storage/magic.ts";
+import { enforceDefaultLimit } from "../lib/ratelimit.ts";
 
 /**
  * Browser upload driver for the form above: the file goes straight from the
@@ -383,6 +384,10 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
   // Client-direct upload, step 1: presigned PUT (JSON).
   app.post("/c/:firmSlug/uploads/start", async (ctx) => {
     const scope = ctx.state.clientScope!;
+    // Upload scope: presigning is cheap for us but enables unbounded bucket
+    // writes if left open. Firm-keyed.
+    const limited = enforceDefaultLimit("upload", ctx.req, scope.firmId);
+    if (limited) return limited;
     const body = await ctx.req.json().catch(() => null);
     const result = await startUpload(deps, scope, body);
     return json(result.payload, result.status);
@@ -392,6 +397,10 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
   app.post("/c/:firmSlug/uploads/complete", async (ctx) => {
     const scope = ctx.state.clientScope!;
     const user = ctx.state.user!;
+    // Upload scope: same budget as /start so a split-second start/complete
+    // pair cannot be scripted past the limiter in bulk.
+    const limited = enforceDefaultLimit("upload", ctx.req, scope.firmId);
+    if (limited) return limited;
     const body = await ctx.req.json().catch(() => null);
     const result = await completeUpload(deps, scope, user.id, body);
     return json(result.payload, result.status);
@@ -401,6 +410,9 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
   app.post("/c/:firmSlug/documents/:documentId/resubmit", async (ctx) => {
     const scope = ctx.state.clientScope!;
     const user = ctx.state.user!;
+    // Upload scope: resubmission is the third upload-shaped write.
+    const limited = enforceDefaultLimit("upload", ctx.req, scope.firmId);
+    if (limited) return limited;
     const body = await ctx.req.json().catch(() => null);
     const result = await resubmitUpload(deps, scope, user.id, ctx.params.documentId, body);
     return json(result.payload, result.status);

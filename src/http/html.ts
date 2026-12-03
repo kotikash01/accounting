@@ -54,6 +54,13 @@ const HEAD =
   input, select, button { font: inherit; padding: .4rem; }
   button { cursor: pointer; }
   table { border-collapse: collapse; } td, th { text-align: left; padding: .3rem .8rem .3rem 0; }
+  /* Review-queue Actions cell (M5): each action is its own row-like block
+     inside the cell so narrow viewports wrap instead of overlapping — the
+     reject form's inline Reason input used to collide with the Approve
+     button when both rendered in one inline row. */
+  td.actions { min-width: 16rem; }
+  td.actions form { display: flex; gap: .4rem; align-items: center; margin: .15rem 0; padding: 0; border: none; }
+  td.actions label { display: flex; gap: .3rem; align-items: center; white-space: nowrap; }
   .error { color: #b00020; } .ok { color: #1b5e20; } .muted { color: #666; }
   nav a { margin-right: 1rem; }
 </style>`;

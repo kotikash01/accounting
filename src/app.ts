@@ -4,7 +4,7 @@ import { getSessionUser, listClientFirms, listStaffFirms } from "./auth/session.
 import { clients, documentRequests, documents, firmMemberships } from "./db/schema.ts";
 import { createClientWithAccess, createFirmWithOwner } from "./lib/firms.ts";
 import { createDocumentRequest } from "./lib/documents.ts";
-import { InvalidTransitionError, transitionDocument } from "./lib/documents.ts";
+import { authorizeDownload, InvalidTransitionError, transitionDocument } from "./lib/documents.ts";
 import type { DocumentStatus } from "./db/schema.ts";
 import {
   BillingFrozenError,
@@ -30,6 +30,9 @@ import {
 } from "./middleware/tenant.ts";
 import { badRequest, conflict, html, notFound, page, redirect } from "./http/html.ts";
 import { withFirmContext } from "./db/tenant.ts";
+import { log, logError, newRequestId } from "./lib/logger.ts";
+import { enforceDefaultLimit, type RateLimitScope } from "./lib/ratelimit.ts";
+import { healthCheck, readinessCheck } from "./lib/health.ts";
 
 export type PortalApp = App<PortalState>;
 
@@ -37,6 +40,51 @@ const NAV = html`<nav><a href="/">Home</a><a href="/switch">Switch context</a></
 
 export function createApp(deps: AppDeps): PortalApp {
   const app = new App<PortalState>();
+
+  /**
+   * 429 when the scope's limit is spent; null = proceed. Uses the
+   * process-wide default store so a scope's budget is shared across ALL
+   * routes in that scope (auth limits on /signup and /login draw from one
+   * pool), not per-route pockets.
+   */
+  function enforceRateLimit(
+    scope: RateLimitScope,
+    req: Request,
+    firmId?: string,
+  ): Response | null {
+    return enforceDefaultLimit(scope, req, firmId);
+  }
+
+  // Structured request logging + crash containment: OUTERMOST middleware
+  // (registered first), so every request — including errors thrown by later
+  // middleware — produces exactly one correlated log line and never a naked
+  // 500 without a stack trace.
+  app.use("/", async (ctx) => {
+    const requestId = ctx.req.headers.get("x-request-id") ?? newRequestId();
+    const started = Date.now();
+    const fields = {
+      request_id: requestId,
+      method: ctx.req.method,
+      path: new URL(ctx.req.url).pathname,
+    };
+    try {
+      const res = await ctx.next();
+      log("info", "request", {
+        ...fields,
+        status: res.status,
+        duration_ms: Date.now() - started,
+      });
+      const headers = new Headers(res.headers);
+      headers.set("x-request-id", requestId);
+      return new Response(res.body, { status: res.status, headers });
+    } catch (err) {
+      logError("request_crash", err, fields);
+      return new Response("Internal Server Error", {
+        status: 500,
+        headers: { "content-type": "text/plain", "x-request-id": requestId },
+      });
+    }
+  });
 
   // Tenant middleware MUST be registered before any /f/:firmSlug/* route
   // (Fresh runs middleware in registration order).
@@ -51,7 +99,9 @@ export function createApp(deps: AppDeps): PortalApp {
   app.all("/api/auth/*", (ctx) => deps.auth.handler(ctx.req));
 
   // ------------------------------------------------------------------ health
-  app.get("/healthz", () => new Response("ok"));
+  // Liveness never touches the DB; readiness proves the DB path end to end.
+  app.get("/healthz", () => healthCheck());
+  app.get("/healthz/ready", () => readinessCheck(deps.db));
 
   // ----------------------------------------------------------------- landing
   app.get("/", async (ctx) => {
@@ -87,6 +137,9 @@ export function createApp(deps: AppDeps): PortalApp {
     `));
 
   app.post("/signup", async (ctx) => {
+    // Auth scope: signup mints sessions from unauthenticated input.
+    const limited = enforceRateLimit("auth", ctx.req);
+    if (limited) return limited;
     const form = await ctx.req.formData();
     const firmName = String(form.get("firmName") ?? "").trim();
     const name = String(form.get("name") ?? "").trim();
@@ -144,6 +197,9 @@ export function createApp(deps: AppDeps): PortalApp {
   });
 
   app.post("/login", async (ctx) => {
+    // Auth scope: password guesses are the classic brute-force target.
+    const limited = enforceRateLimit("auth", ctx.req);
+    if (limited) return limited;
     const form = await ctx.req.formData();
     const email = String(form.get("email") ?? "").trim().toLowerCase();
     const password = String(form.get("password") ?? "");
@@ -162,6 +218,9 @@ export function createApp(deps: AppDeps): PortalApp {
   });
 
   app.post("/login/magic", async (ctx) => {
+    // Auth scope: each hit spends a magic-link email — classic mail-bomb target.
+    const limited = enforceRateLimit("auth", ctx.req);
+    if (limited) return limited;
     const form = await ctx.req.formData();
     const email = String(form.get("email") ?? "").trim().toLowerCase();
     try {
@@ -197,6 +256,10 @@ export function createApp(deps: AppDeps): PortalApp {
   app.post("/invite/:token", async (ctx) => {
     const user = await getSessionUser(deps.auth, ctx.req);
     if (!user) return redirect(`/login?next=${encodeURIComponent(ctx.req.url)}`);
+    // Auth scope: token redemption is single-use — scriptable hammering on a
+    // token space must hit the limiter, not the invitations table.
+    const limited = enforceRateLimit("auth", ctx.req, user.id);
+    if (limited) return limited;
     try {
       const result = await redeemInvitation(deps.db, user.id, ctx.params.token);
       if (result.inviteeType === "internal") {
@@ -484,7 +547,7 @@ export function createApp(deps: AppDeps): PortalApp {
         <h2>Review queue</h2>
         ${rows.length === 0
           ? html`<p class="muted">No documents uploaded yet.</p>`
-          : html`<table><tr><th>Client</th><th>Type</th><th>Description</th><th>Version</th><th>Status</th><th>Actions</th></tr>
+          : html`<table><tr><th>Client</th><th>Type</th><th>Description</th><th>Version</th><th>Status</th><th>Preview</th><th>Actions</th></tr>
             ${
             rows.map((d) =>
               html`
@@ -494,7 +557,8 @@ export function createApp(deps: AppDeps): PortalApp {
                   <td>${d.description ?? ""}</td>
                   <td>v${d.version}</td>
                   <td>${d.status}</td>
-                  <td>
+                  <td><a href="/f/${firm.slug}/documents/${d.id}/preview">Preview</a></td>
+                  <td class="actions">
                                   ${d.status === "uploaded"
                                     ? html`
                                       <form method="post" action="/f/${firm.slug}/documents/${d
@@ -512,7 +576,7 @@ export function createApp(deps: AppDeps): PortalApp {
                                         <button type="submit">Approve</button>
                                       </form>
                                       <form method="post" action="/f/${firm.slug}/documents/${d
-                                        .id}/review" style="display:inline">
+                                        .id}/review" class="reject-form">
                                         <input type="hidden" name="action" value="rejected">
                                         <label>Reason <input name="reason" required></label>
                                         <button type="submit">Reject</button>
@@ -594,6 +658,47 @@ export function createApp(deps: AppDeps): PortalApp {
       throw err;
     }
     return redirect(`/f/${firm.slug}/documents`);
+  });
+
+  // Staff preview (M2 follow-up, fixed in M5): reviewing a client's upload
+  // means SEEING it. Same authorization gate as the client download path —
+  // authorizeDownload selects the version row under the firm's RLS context,
+  // so a staff member of another firm gets a 404, never a URL — but the
+  // presigned URL carries `inline` disposition so the browser renders the
+  // PDF/image instead of saving it.
+  app.get("/f/:firmSlug/documents/:documentId/preview", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    const download = await authorizeDownload(
+      deps.db,
+      deps.storage,
+      firm.firmId,
+      user.id,
+      ctx.params.documentId,
+      null,
+      "inline",
+    );
+    if (!download) return notFound();
+    return new Response(null, { status: 302, headers: { location: download.url } });
+  });
+
+  // Staff download: identical gate, `attachment` disposition — the file
+  // saves instead of rendering (kept distinct from preview on purpose:
+  // "let me open it" and "let me keep it" are different audits).
+  app.get("/f/:firmSlug/documents/:documentId/download", async (ctx) => {
+    const firm = ctx.state.firm!;
+    const user = ctx.state.user!;
+    const download = await authorizeDownload(
+      deps.db,
+      deps.storage,
+      firm.firmId,
+      user.id,
+      ctx.params.documentId,
+      null,
+      "attachment",
+    );
+    if (!download) return notFound();
+    return new Response(null, { status: 302, headers: { location: download.url } });
   });
 
   // ------------------------------------------------------------ client portal

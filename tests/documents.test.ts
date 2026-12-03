@@ -284,7 +284,83 @@ Deno.test("sniffMime: signatures and junk", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Criterion 4: cross-firm download 404; authorized client gets a URL
+// M2 follow-up (a): staff preview/download, including UNDER-REVIEW documents
+// ---------------------------------------------------------------------------
+
+Deno.test("staff: preview and download of an UNDER-REVIEW upload, authorized + cross-firm", async () => {
+  const a = await seedFirmWithClient("Staff Preview Firm");
+  const b = await seedFirmWithClient("Staff Preview Other");
+
+  const uploaded = await uploadAsClient(a.clientCookie, a.firm.slug, PDF_BYTES, {
+    filename: "under-review.pdf",
+    claimedMime: "application/pdf",
+  });
+  assertEquals(uploaded.completeStatus, 200);
+  const { documentId } = uploaded.body as { documentId: string };
+
+  // Push it into the review state the M2 follow-up is about.
+  await transitionDocument(h.db, a.firm.firmId, a.firm.owner.userId, documentId, "pending_review");
+
+  // Owner session cookie through the real magic-link flow.
+  const form = new FormData();
+  form.set("email", a.firm.owner.email);
+  await appRequest(h, "/login/magic", { method: "POST", body: form });
+  const link = h.magicLinks.at(-1);
+  assert(link, "magic link captured");
+  const callback = await appRequest(h, link.url.replace("http://localhost:8000", ""));
+  const staffCookie = cookieOf(callback);
+  assert(staffCookie.length > 0, "staff session cookie");
+
+  // Preview: inline disposition — the browser renders it.
+  const preview = await requestWithCookie(
+    h,
+    `/f/${a.firm.slug}/documents/${documentId}/preview`,
+    staffCookie,
+  );
+  assertEquals(preview.status, 302);
+  assert(
+    (preview.headers.get("location") ?? "").includes("disposition=inline"),
+    "staff preview must be INLINE",
+  );
+
+  // Download: attachment disposition — the file saves.
+  const download = await requestWithCookie(
+    h,
+    `/f/${a.firm.slug}/documents/${documentId}/download`,
+    staffCookie,
+  );
+  assertEquals(download.status, 302);
+  assert(
+    (download.headers.get("location") ?? "").includes("disposition=attachment"),
+    "staff download must be ATTACHMENT",
+  );
+
+  // A staff member of ANOTHER firm gets 404 on both — never a URL.
+  const formB = new FormData();
+  formB.set("email", b.firm.owner.email);
+  await appRequest(h, "/login/magic", { method: "POST", body: formB });
+  const linkB = h.magicLinks.at(-1);
+  assert(linkB, "magic link captured for firm B owner");
+  const callbackB = await appRequest(h, linkB.url.replace("http://localhost:8000", ""));
+  const staffCookieB = cookieOf(callbackB);
+  assert(staffCookieB.length > 0, "firm B staff session cookie");
+
+  const foreignPreview = await requestWithCookie(
+    h,
+    `/f/${a.firm.slug}/documents/${documentId}/preview`,
+    staffCookieB,
+  );
+  assertEquals(foreignPreview.status, 404, "cross-firm preview must 404");
+  const foreignDownload = await requestWithCookie(
+    h,
+    `/f/${a.firm.slug}/documents/${documentId}/download`,
+    staffCookieB,
+  );
+  assertEquals(foreignDownload.status, 404, "cross-firm download must 404");
+});
+
+// ---------------------------------------------------------------------------
+// Criterion 5: rejection -> resubmission creates a new version, original kept
 // ---------------------------------------------------------------------------
 
 Deno.test("criterion 4: cross-firm download is 404; authorized client gets a presigned URL", async () => {

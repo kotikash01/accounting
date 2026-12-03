@@ -242,10 +242,14 @@ export async function finalizeUpload(
 }
 
 /**
- * Mint a short-lived presigned download URL for a version the caller is
- * authorized to read. Authorization IS the DB check: the version row is
- * selected under the firm's RLS context, so a client of another firm — or a
- * staff member of an uninvolved firm — gets zero rows and a 404, never a URL.
+ * Mint a short-lived presigned URL for a version the caller is authorized to
+ * read. Authorization IS the DB check: the version row is selected under the
+ * firm's RLS context, so a client of another firm — or a staff member of an
+ * uninvolved firm — gets zero rows and a 404, never a URL.
+ *
+ * `disposition` controls the browser behavior: "inline" for in-browser
+ * preview (staff reviewing a pending document), "attachment" to force a
+ * download. Defaults to "attachment" — the long-standing download behavior.
  */
 export async function authorizeDownload(
   db: Db,
@@ -254,6 +258,7 @@ export async function authorizeDownload(
   userId: string,
   documentId: string,
   version: number | null,
+  disposition: "inline" | "attachment" = "attachment",
 ): Promise<{ url: string; filename: string; mimeType: string } | null> {
   return await db.transaction(async (tx) => {
     await tx.execute(sql`select set_config('app.firm_id', ${firmId}, true)`);
@@ -273,7 +278,11 @@ export async function authorizeDownload(
     const chosen = version === null ? rows[0] : rows.find((r) => r.version === version);
     if (!chosen) return null;
 
-    const url = await storage.presignDownload(chosen.objectKey, DOWNLOAD_URL_TTL_SECONDS);
+    const url = await storage.presignDownload(
+      chosen.objectKey,
+      DOWNLOAD_URL_TTL_SECONDS,
+      disposition,
+    );
     return { url, filename: chosen.filename, mimeType: chosen.mimeType };
   });
 }

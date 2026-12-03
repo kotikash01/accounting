@@ -22,6 +22,7 @@ import {
   setTransactionContext,
 } from "../lib/invoices.ts";
 import { getFirmConnectAccount } from "../lib/payments.ts";
+import { enforceDefaultLimit } from "../lib/ratelimit.ts";
 import type { AppDeps } from "../middleware/tenant.ts";
 import type { PortalApp } from "../app.ts";
 import { clientPortalMiddleware } from "./clientPortal.ts";
@@ -124,7 +125,12 @@ export function registerClientInvoiceRoutes(app: PortalApp, deps: AppDeps): void
   });
 
   app.post("/c/:firmSlug/invoices/:invoiceId/pay", async (ctx) => {
+    // Payment scope: each hit mints a Stripe session — the most expensive
+    // unauthenticated-adjacent action in the product. Firm-keyed, so one
+    // client's abuse cannot starve another firm.
     const scope = ctx.state.clientScope!;
+    const limited = enforceDefaultLimit("payment", ctx.req, scope.firmId);
+    if (limited) return limited;
     const user = ctx.state.user!;
     if (!deps.stripe) {
       return page(
