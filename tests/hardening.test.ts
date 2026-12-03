@@ -209,11 +209,11 @@ Deno.test("rate limit: payment endpoint is firm-keyed, firms isolated (load test
     // (identity-scoped pin: safe under --parallel, touches no other identity).
     pinIdentityRuleForTests("payment", firmId, { windowMs: 60_000, max: 2 });
 
-    async function sentInvoice(
+    const sentInvoice = async (
       firmId_: string,
       ownerId_: string,
       clientId_: string,
-    ): Promise<string> {
+    ): Promise<string> => {
       const due = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10);
       const created = await createInvoice(h.db, firmId_, ownerId_, {
         clientId: clientId_,
