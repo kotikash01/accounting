@@ -223,7 +223,7 @@ Deno.test("rate limit: payment endpoint is firm-keyed, firms isolated (load test
       });
       await transitionInvoice(h.db, firmId_, ownerId_, created.invoiceId, "sent");
       return created.invoiceId;
-    }
+    };
 
     const invoiceA = await sentInvoice(firmId, owner.userId, clientId);
     const invoiceB = await sentInvoice(other.firmId, other.owner.userId, other.clientId);
