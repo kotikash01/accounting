@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: portal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # The app connects as the RESTRICTED portal_app role so RLS is genuinely
+      # exercised; migrations use the superuser connection.
+      DATABASE_URL: postgresql://portal_app:portal_app_dev@localhost:5432/portal_test
+      MIGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/portal_test
+      APP_URL: http://localhost:8000
+      AUTH_SECRET: ci-secret-not-for-production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Format check
+        run: deno fmt --check
+
+      - name: Lint
+        run: deno lint
+
+      - name: Type check
+        run: deno task check
+
+      - name: Test (real Postgres, RLS enforced)
+        run: deno task test
