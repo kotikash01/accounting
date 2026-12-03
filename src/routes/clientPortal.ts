@@ -19,7 +19,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { getSessionUser } from "../auth/session.ts";
 import { clientAccess, documentRequests, documents, firms } from "../db/schema.ts";
 import { withUserContext } from "../db/tenant.ts";
-import { html, json, notFound, page } from "../http/html.ts";
+import { html, json, notFound, page, type SafeHtml } from "../http/html.ts";
 import { authorizeDownload, finalizeUpload, UploadValidationError } from "../lib/documents.ts";
 import { isMimeAllowed, isSizeAllowed, MAX_UPLOAD_BYTES } from "../storage/magic.ts";
 import type { AppDeps, PortalState } from "../middleware/tenant.ts";
@@ -411,7 +411,7 @@ export function registerClientPortalRoutes(app: PortalApp, deps: AppDeps): void 
   });
 }
 
-function errorPage(message: string): string {
+function errorPage(message: string): SafeHtml {
   return html`
     <h1>Upload failed</h1>
     <p class="error">${message}</p>

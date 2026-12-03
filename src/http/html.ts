@@ -12,28 +12,41 @@ export function esc(value: unknown): string {
     .replaceAll("'", "&#39;");
 }
 
-/** Auto-escaping HTML template tag: only SafeHtml values pass through raw. */
+/** Marked-safe wrapper: interpolating a SafeHtml renders it raw. */
 export class SafeHtml {
   constructor(readonly value: string) {}
+
+  valueOf(): string {
+    return this.value;
+  }
 }
 
+/** Escape hatch for markup the app itself authored (never user data). */
 export function raw(markup: string): SafeHtml {
   return new SafeHtml(markup);
 }
 
+/** Auto-escaping HTML template tag. Plain strings (user data) are escaped;
+ * nested html`` fragments, arrays of them, and raw() markup pass through
+ * unchanged — so `.map()` lists compose correctly instead of being
+ * stringified into visible text. */
 export function html(
   strings: TemplateStringsArray,
   ...values: unknown[]
-): string {
+): SafeHtml {
   let out = "";
   for (let i = 0; i < strings.length; i++) {
     out += strings[i];
-    if (i < values.length) {
-      const v = values[i];
-      out += v instanceof SafeHtml ? v.value : esc(v);
-    }
+    if (i < values.length) out += renderValue(values[i]);
   }
-  return out;
+  return new SafeHtml(out);
+}
+
+function renderValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (value instanceof SafeHtml) return value.value;
+  if (Array.isArray(value)) return value.map(renderValue).join("");
+  return esc(value);
 }
 
 const HEAD =
@@ -49,9 +62,10 @@ const HEAD =
   nav a { margin-right: 1rem; }
 </style>`;
 
-export function page(body: string, status = 200): Response {
+export function page(body: SafeHtml | string, status = 200): Response {
+  const markup = typeof body === "string" ? body : body.value;
   return new Response(
-    `<!DOCTYPE html><html lang="en"><head><title>Accounting Portal</title>${HEAD}</head><body>${body}</body></html>`,
+    `<!DOCTYPE html><html lang="en"><head><title>Accounting Portal</title>${HEAD}</head><body>${markup}</body></html>`,
     { status, headers: { "content-type": "text/html; charset=utf-8" } },
   );
 }
@@ -63,15 +77,15 @@ export function redirect(location: string, extraHeaders: HeadersInit = []): Resp
   });
 }
 
-export function notFound(): Response {
-  return new Response("Not Found", { status: 404 });
-}
-
 export function json(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+export function notFound(): Response {
+  return new Response("Not Found", { status: 404 });
 }
 
 export function badRequest(message: string): Response {
